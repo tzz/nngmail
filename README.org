@@ -27,76 +27,146 @@ auth-source entry and no new consent screen.
 * Getting an OAuth client
 
 Skip this if your auth-source entry already has =client-id= and
-=client-secret= (an xoauth2 IMAP setup has them).  Otherwise make your
-own client in Google Cloud.  It is free, and a client used only by
-your own accounts needs no verification.
+=client-secret= (an xoauth2 IMAP setup has them).  An IMAP app
+password cannot be used: the Gmail REST API accepts only OAuth 2.0
+tokens.  You create your own private OAuth client in Google Cloud once
+(free; no app verification when only your own accounts use it), and
+nngmail trades its client ID and secret for tokens from then on.
+About ten minutes in a browser.  The console's menus as of late 2026;
+Google renames them now and then.
+
+** Step 1: create a Google Cloud project
 
 1. Open https://console.cloud.google.com/ signed in as the Gmail
-   account.  Create a project (any name, for example =gnus=).
-2. =APIs & Services → Library=: search "Gmail API", click Enable.
-   Enable the Google Drive API too if you want =nngmail-gdocs=.
-3. =APIs & Services → OAuth consent screen=: user type =External=, an
-   app name, your address as the support and developer contact.
-   Scopes: add =https://mail.google.com/=.  Under =Test users= add every
-   address you will log in as.
-4. =APIs & Services → Credentials → Create credentials → OAuth client
-   ID=: application type =Desktop app=.  Copy the client ID
-   (=…apps.googleusercontent.com=) and the client secret (=GOCSPX-…=).
-   A Desktop client accepts any =http://localhost:PORT= redirect, which
-   is what the loopback flow uses.
-5. Put them in the auth-source entry for the account, as in the next
-   section.
+   account.
+2. In the top bar, next to the Google Cloud logo, open the project
+   dropdown and click =New Project=.
+3. Name it anything (for example =gnus=), click =Create=, and make
+   sure the new project is selected in the dropdown.
 
-While the consent screen stays in =Testing=, Google expires refresh
-tokens after seven days, so nngmail sends you through the consent
-page weekly.  To stop that, click =Publish app= on the consent screen.
-Google warns that publishing needs verification; for a client that
-only your own accounts use, it keeps working unverified, with one
-"Google hasn't verified this app" page at consent that you click
-through.
+** Step 2: turn on the Gmail API
 
-The first server open launches the consent page in a browser and
-waits for the redirect on the =redirect-uri= port (=oauth2-loopback=
-does the catching; without it oauth2.el asks you to paste the code).
-On a machine without a browser, forward that port over SSH or paste
-the code.  After consent the token is stored in =oauth2-token-file=
-and renews itself.
+1. Open the =☰= menu and go to =APIs & Services → Library=.
+2. Search for =Gmail API=, open it, click =Enable=.  Enable the
+   =Google Drive API= too if you plan to use =nngmail-gdocs=.
+
+** Step 3: the OAuth consent screen
+
+1. Open the =☰= menu and go to =Google Auth Platform → Overview= (on
+   older consoles: =APIs & Services → OAuth consent screen=).
+2. Click =Get started= and answer the prompts:
+   - App information: an app name (for example =gnus=) and your
+     address as the user support email.
+   - Audience: =External=.  Choose =Internal= only on a paid Google
+     Workspace domain where every account you will use is on that
+     domain; Internal apps need no publishing (Step 5).
+   - Contact information: your address again; agree to the terms;
+     =Create=.
+
+** Step 4: grant the Gmail scope
+
+1. In the left sidebar under =Google Auth Platform=, click =Data
+   access=.  If the Gmail scopes are missing in the next step, reload
+   the page so it picks up the API enabled in Step 2.
+2. Click =Add or remove scopes=.
+3. In the =Filter= box above the table type =mail.google.com= and
+   press =Enter=.
+4. Tick =https://mail.google.com/=, click =Update= at the bottom, then
+   =Save= on the Data access page.
+
+** Step 5: avoid weekly re-logins (External apps only)
+
+1. In the left sidebar under =Google Auth Platform=, click =Audience=.
+2. Under =Test users=, click =+ Add users=, add every Gmail address
+   you will log in as, =Save=.
+3. Under =Publishing status=, click =Publish app= and confirm.
+   An External app left in =Testing= expires its refresh tokens after
+   seven days, so nngmail would send you through the consent page
+   weekly.  Google warns that publishing needs verification; an
+   unverified app keeps working for your own accounts.
+
+** Step 6: create the client ID and secret
+
+1. In the left sidebar under =Google Auth Platform=, click =Clients=,
+   then =+ Create client=.
+2. Application type =Desktop app=, name it =nngmail=, =Create=.
+3. Copy the client ID (=…apps.googleusercontent.com=) and the client
+   secret (=GOCSPX-…=).  A Desktop client accepts the
+   =http://localhost:PORT= redirect that =oauth2-loopback= uses.
+
+** Step 7: put them in auth-source
+
+Either format works.  JSON (a file listed in =auth-sources= with a
+=.json= or =.json.gpg= extension):
+
+#+begin_src json
+{
+  "machine": "my-gmail",
+  "login": "you@example.com",
+  "auth": "xoauth2",
+  "auth-url": "https://accounts.google.com/o/oauth2/auth",
+  "token-url": "https://accounts.google.com/o/oauth2/token",
+  "client-id": "1234567890-abc.apps.googleusercontent.com",
+  "client-secret": "GOCSPX-...",
+  "redirect-uri": "http://localhost:8999",
+  "scope": "https://mail.google.com/"
+}
+#+end_src
+
+netrc (=~/.authinfo.gpg=), one line:
+
+#+begin_example
+machine my-gmail login you@example.com auth xoauth2 auth-url https://accounts.google.com/o/oauth2/auth token-url https://accounts.google.com/o/oauth2/token client-id 1234567890-abc.apps.googleusercontent.com client-secret GOCSPX-... redirect-uri http://localhost:8999 scope https://mail.google.com/
+#+end_example
+
+A =password= key left over from IMAP can stay; nngmail ignores it.
+Sending through =smtp.gmail.com= port 587 can keep using an app
+password; only the REST side needs OAuth.
+
+** Step 8: point Gnus at it and log in once
+
+#+begin_src emacs-lisp
+(add-to-list 'gnus-secondary-select-methods '(nngmail "my-gmail"))
+;; or, as the primary method:
+;; (setq gnus-select-method '(nngmail "my-gmail"))
+#+end_src
+
+1. Save the auth-source file and load the Gnus configuration.
+2. =M-x auth-source-forget-all-cached=, then =M-x gnus=.
+3. The first server open launches Google's consent page in a browser;
+   =oauth2-loopback= catches the redirect on port 8999 (without it,
+   oauth2.el asks you to paste the code).  On a headless machine over
+   SSH, forward the port first so your local browser can complete the
+   callback: =ssh -L 8999:localhost:8999 user@remote-host=.
+4. After consent the token is stored in =oauth2-token-file= and
+   renews itself.
+
+** Troubleshooting
+
+- "Google hasn't verified this app" on first login: expected for an
+  unverified External app.  Click =Advanced= at the bottom left of the
+  card, then =Go to gnus (unsafe)=.
+- Asked to log in again every seven days (=invalid_grant=, expired
+  token): the app is still in =Testing=.  =Google Auth Platform →
+  Audience → Publish app= (Step 5), then authenticate once more.
+- =Error 403: access_denied= at login: your address is not under
+  =Test users= (while in Testing), or the =https://mail.google.com/=
+  scope was not saved under =Data access= (Step 4).
+- =Error 400: redirect_uri_mismatch=: the client is a =Web
+  application=, not a =Desktop app=.  Create a new client with the
+  right type (Step 6).
+- =403: Gmail API has not been used in project … before or it is
+  disabled=: the Gmail API must be enabled in the same project that
+  holds the OAuth client (Steps 1 and 2).
 
 * Setup
 
-Your =~/.authinfo.gpg= entry stays as it is for the xoauth2 plugin:
-
-#+begin_example
-machine work-gmail login you@example.com port imaps auth xoauth2
-  auth-url https://accounts.google.com/o/oauth2/auth
-  token-url https://accounts.google.com/o/oauth2/token
-  client-id 123.apps.googleusercontent.com client-secret GOCSPX-...
-  redirect-uri http://localhost:8999 scope https://mail.google.com/
-#+end_example
-
-The same entry in auth-source's JSON format (a file listed in =auth-sources=
-with a =.json= extension, e.g. =~/.authinfo.json.gpg=):
-
-#+begin_src json
-[
-  {
-    "machine": "gmail",
-    "login": "you@example.com",
-    "auth": "xoauth2",
-    "auth-url": "https://accounts.google.com/o/oauth2/auth",
-    "token-url": "https://accounts.google.com/o/oauth2/token",
-    "client-id": "123.apps.googleusercontent.com",
-    "client-secret": "GOCSPX-...",
-    "redirect-uri": "http://localhost:8999",
-    "scope": "https://mail.google.com/"
-  }
-]
-#+end_src
-
-Keys map as in netrc: =machine= is =:host=, =login= is =:user=; every other
-key becomes a keyword of the same name.  No =port= is needed for nngmail
-(it talks HTTPS, not IMAP), but adding =\"port\": \"imaps\"= lets the same
-entry serve nnimap and the xoauth2 plugin too.
+The auth-source entry is the one from Step 7 above; an existing
+xoauth2 IMAP entry serves as it is.  Keys map as in netrc: =machine=
+is =:host=, =login= is =:user=; every other key becomes a keyword of
+the same name.  No =port= is needed for nngmail (it talks HTTPS, not
+IMAP), but adding =port imaps= lets the same entry serve nnimap and the
+xoauth2 plugin too.
 
 nngmail looks the entry up by =:host= = the nngmail server name first, then
 =gmail.com=, =imap.gmail.com=, =smtp.gmail.com=.  Set =nngmail-auth-host= in
