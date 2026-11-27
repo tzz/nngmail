@@ -15,12 +15,52 @@ auth-source entry and no new consent screen.
 - optional: =plz= from GNU ELPA plus =curl= on PATH (much faster than url.el;
   used automatically when present, see =nngmail-use-plz=)
 - a Google OAuth client with the scope =https://mail.google.com/= (the same
-  one used for IMAP xoauth2; the full-mail scope covers the REST API)
+  one used for IMAP xoauth2; the full-mail scope covers the REST API).
+  An IMAP app password is not enough: the REST API accepts only OAuth
+  tokens.  See "Getting an OAuth client" below if you do not have one.
 - optional: =transient= 0.7+ for the =L L= menu (=nngmail-menu.el=)
 - optional: efrit 0.13+ for =nngmail-efrit.el=
 - optional: the =pills= package; when loaded, nngmail's mode-line and
   status pills are drawn with it, so they match any other pills on
   your screen
+
+* Getting an OAuth client
+
+Skip this if your auth-source entry already has =client-id= and
+=client-secret= (an xoauth2 IMAP setup has them).  Otherwise make your
+own client in Google Cloud.  It is free, and a client used only by
+your own accounts needs no verification.
+
+1. Open https://console.cloud.google.com/ signed in as the Gmail
+   account.  Create a project (any name, for example =gnus=).
+2. =APIs & Services → Library=: search "Gmail API", click Enable.
+   Enable the Google Drive API too if you want =nngmail-gdocs=.
+3. =APIs & Services → OAuth consent screen=: user type =External=, an
+   app name, your address as the support and developer contact.
+   Scopes: add =https://mail.google.com/=.  Under =Test users= add every
+   address you will log in as.
+4. =APIs & Services → Credentials → Create credentials → OAuth client
+   ID=: application type =Desktop app=.  Copy the client ID
+   (=…apps.googleusercontent.com=) and the client secret (=GOCSPX-…=).
+   A Desktop client accepts any =http://localhost:PORT= redirect, which
+   is what the loopback flow uses.
+5. Put them in the auth-source entry for the account, as in the next
+   section.
+
+While the consent screen stays in =Testing=, Google expires refresh
+tokens after seven days, so nngmail sends you through the consent
+page weekly.  To stop that, click =Publish app= on the consent screen.
+Google warns that publishing needs verification; for a client that
+only your own accounts use, it keeps working unverified, with one
+"Google hasn't verified this app" page at consent that you click
+through.
+
+The first server open launches the consent page in a browser and
+waits for the redirect on the =redirect-uri= port (=oauth2-loopback=
+does the catching; without it oauth2.el asks you to paste the code).
+On a machine without a browser, forward that port over SSH or paste
+the code.  After consent the token is stored in =oauth2-token-file=
+and renews itself.
 
 * Setup
 
