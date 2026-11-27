@@ -101,65 +101,16 @@ pixels.  `clear-image-cache' on all frames covers the latter."
   (when (fboundp 'clear-image-cache)
     (ignore-errors (funcall 'clear-image-cache t))))
 
-(defvar nngmail-reload--load-times nil
-  "Alist (FEATURE . TIME) of when each nngmail file was loaded into this Emacs.")
-
-(defun nngmail-reload--note-load (file)
-  "Record the load time of FILE when it is one of nngmail's.
-On `after-load-functions'."
-  (let ((base (file-name-base file)))
-    (when (string-prefix-p nngmail-reload--feature-prefix base)
-      (setf (alist-get (intern base) nngmail-reload--load-times) (current-time)))))
-
-(add-hook 'after-load-functions #'nngmail-reload--note-load)
+;; Load times, the feature list and `nngmail-build-info' live in
+;; nngmail.el since 1.4.0, so the report is available without this file.
+(defvaralias 'nngmail-reload--load-times 'nngmail--load-times)
+(defalias 'nngmail-reload--library-file #'nngmail--library-file)
 
 ;;;###autoload
-(defun nngmail-build-info ()
-  "One line saying which nngmail code this Emacs runs.
-The version, the source directory, the newest source modification
-time, and the files edited on disk after they were loaded -- those run
-old code until `nngmail-reload'.  For test-drive reports and bug
-reports; interactively, shown in the echo area."
-  (interactive)
-  (let* ((loaded (delq nil (mapcar (lambda (f)
-                                     (let ((path (nngmail-reload--library-file f)))
-                                       (and path (cons f path))))
-                                   (nngmail-reload-features))))
-         (dir (and loaded (abbreviate-file-name (file-name-directory (cdar loaded)))))
-         (newest nil) (stale nil))
-    (dolist (lp loaded)
-      (let* ((el (concat (cdr lp) ".el"))
-             (mtime (and (file-exists-p el) (file-attribute-modification-time (file-attributes el))))
-             (load-time (cdr (assq (car lp) nngmail-reload--load-times))))
-        (when (and mtime (or (null newest) (time-less-p newest mtime))) (setq newest mtime))
-        ;; Loaded before the hook existed counts as unknown, not stale.
-        (when (and mtime load-time (time-less-p load-time mtime))
-          (push (symbol-name (car lp)) stale))))
-    (let ((info (format "nngmail %s from %s, sources last modified %s%s"
-                        (if (boundp 'nngmail-version) (symbol-value 'nngmail-version) "?")
-                        (or dir "?")
-                        (if newest (format-time-string "%F %T" newest) "?")
-                        (if stale
-                            (format ".  STALE in this Emacs (edited on disk after loading): %s -- reload before trusting results"
-                                    (mapconcat #'identity (nreverse stale) ", "))
-                          ""))))
-      (when (called-interactively-p 'interactive) (message "%s" info))
-      info)))
-
 (defun nngmail-reload-features ()
   "The loaded nngmail features, oldest first (the order to reload them in).
 `features' lists the newest first."
-  (reverse
-   (seq-filter (lambda (f)
-                 (and (string-prefix-p nngmail-reload--feature-prefix (symbol-name f))
-                      (not (memq f nngmail-reload--never))))
-               features)))
-
-(defun nngmail-reload--library-file (feature)
-  "The file FEATURE was loaded from, sans extension, or nil."
-  (let ((file (or (locate-library (symbol-name feature))
-                  (symbol-file feature 'provide))))
-    (and file (file-name-sans-extension file))))
+  (seq-remove (lambda (f) (memq f nngmail-reload--never)) (nngmail-features)))
 
 (defun nngmail-reload--clear-caches ()
   "Empty the image and metric caches; return how many were cleared."
@@ -304,7 +255,8 @@ first: their files may have loaded before nngmail.el rebuilt the map."
             (ignore-errors (funcall 'nngmail-menu--install))))))))
 
 (defun nngmail-reload--run (verbose)
-  "The body of `nngmail-reload', run from its freshly loaded definition."
+  "The body of `nngmail-reload', run from its freshly loaded definition.
+VERBOSE lists each file as it loads."
   (let ((load-prefer-newer t)
         (loaded 0)
         (failed nil)

@@ -1984,27 +1984,36 @@ IMAP for the rest of the session until `nngmail-imap-retry'."
 
 
 (ert-deftest nngmail-test-offer-import-on-empty-index ()
-  "A first open with an empty index offers an IMAP import; declining or an
-unavailable IMAP falls through to the normal first sync."
+  "A first open with an empty index offers an IMAP import once per session;
+declining, an unavailable IMAP or any other import failure falls through
+to the normal first sync and is reported, and the question is not asked
+again on the next sync."
   (nngmail-test-with-mock nil
     (let ((a (nngmail-test--account))
           (noninteractive nil)
           (nngmail-offer-import 'ask)
           (nngmail--imap-unavailable-reason nil)
-          imported warned)
+          (nngmail--import-offered nil)
+          imported warned asked)
       (cl-letf (((symbol-function 'nngmail--imap-import) (lambda (&rest _) (setq imported t) 5))
                 ((symbol-function 'nngmail--imap-close) #'ignore)
                 ((symbol-function 'display-warning) (lambda (&rest a) (setq warned (cadr a))))
                 ((symbol-function 'nngmail--message) #'ignore))
-        ;; Decline.
-        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) nil)))
+        ;; Decline: no import, and the next sync does not ask again.
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) (setq asked t) nil)))
           (should-not (nngmail--maybe-offer-import a))
-          (should-not imported))
-        ;; Accept.
+          (should asked)
+          (should-not imported)
+          (setq asked nil)
+          (should-not (nngmail--maybe-offer-import a))
+          (should-not asked))
+        ;; A new session (or `nngmail-backfill'): asked again; accept.
+        (setq nngmail--import-offered nil)
         (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t)))
           (should (nngmail--maybe-offer-import a))
           (should imported))
         ;; Non-empty index: no offer at all.
+        (setq nngmail--import-offered nil)
         (nngmail-test--seed a '((1 "x" ("INBOX"))))
         (setq imported nil)
         (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) (error "must not ask"))))
@@ -2012,6 +2021,7 @@ unavailable IMAP falls through to the normal first sync."
         (should-not imported))
       ;; IMAP unavailable: warn, mark, continue.
       (let ((b (progn (nngmail--new-tables a) a)))
+        (setq nngmail--import-offered nil)
         (cl-letf (((symbol-function 'nngmail--imap-import)
                    (lambda (&rest _) (signal 'nngmail-imap-unavailable '("IMAP access is disabled"))))
                   ((symbol-function 'nngmail--imap-close) #'ignore)
@@ -2021,8 +2031,44 @@ unavailable IMAP falls through to the normal first sync."
           (should-not (nngmail--maybe-offer-import b))
           (should (string-match-p "IMAP access is disabled" warned))
           (should (string-match-p "normal first sync" warned))
-          (should nngmail--imap-unavailable-reason))))))
+          (should nngmail--imap-unavailable-reason))
+        ;; Any other failure (an EXAMINE of a missing mailbox) is reported
+        ;; too, instead of a silent fall-through.
+        (setq nngmail--import-offered nil warned nil)
+        (cl-letf (((symbol-function 'nngmail--imap-import)
+                   (lambda (&rest _) (signal 'nngmail-error '("IMAP EXAMINE [Gmail]/All Mail failed: NO Unknown Mailbox"))))
+                  ((symbol-function 'nngmail--imap-close) #'ignore)
+                  ((symbol-function 'y-or-n-p) (lambda (_) t))
+                  ((symbol-function 'display-warning) (lambda (&rest a) (setq warned (cadr a))))
+                  ((symbol-function 'nngmail--message) #'ignore)
+                  ((symbol-function 'nngmail--log) #'ignore))
+          (should-not (nngmail--maybe-offer-import b))
+          (should (string-match-p "IMAP import failed: .*Unknown Mailbox" warned)))))))
 
+(ert-deftest nngmail-test-imap-special-mailboxes ()
+  "Gmail's system folders are found by their special-use flags, in any language."
+  (let ((nngmail--imap-special-mailboxes nil)
+        (nngmail-imap-all-mail nil) (nngmail-imap-spam nil) (nngmail-imap-trash nil))
+    (cl-letf (((symbol-function 'nnimap-command)
+               (lambda (&rest _)
+                 ;; what nnimap-command returns for a Gmail LIST, old-style account
+                 '(t ("LIST" ("\\HasNoChildren") "/" "INBOX")
+                     ("LIST" ("\\HasChildren" "\\Noselect") "/" "[Imap]")
+                     ("LIST" ("\\All" "\\HasNoChildren") "/" "[Imap]/All Mail")
+                     ("LIST" ("\\HasNoChildren" "\\Junk") "/" "[Imap]/Spam")
+                     ("LIST" ("\\HasNoChildren" "\\Trash") "/" "[Imap]/Trash")
+                     ("LIST" ("\\HasNoChildren" "\\Sent") "/" "[Imap]/Sent Mail")))))
+      (should (equal "[Imap]/All Mail" (nngmail--imap-mailbox 'all)))
+      (should (equal "[Imap]/Spam" (nngmail--imap-mailbox 'spam)))
+      (should (equal "[Imap]/Trash" (nngmail--imap-mailbox 'trash)))
+      ;; the option wins when set
+      (let ((nngmail-imap-all-mail "[Gmail]/Alle Nachrichten"))
+        (should (equal "[Gmail]/Alle Nachrichten" (nngmail--imap-mailbox 'all)))))
+    ;; no \\All flag anywhere: a clear error naming the option
+    (setq nngmail--imap-special-mailboxes nil)
+    (cl-letf (((symbol-function 'nnimap-command)
+               (lambda (&rest _) '(t ("LIST" ("\\HasNoChildren") "/" "INBOX")))))
+      (should-error (nngmail--imap-mailbox 'all) :type 'nngmail-error))))
 
 (ert-deftest nngmail-test-reload ()
   "`nngmail-reload' reloads the nngmail features, upgrades stale account
@@ -2255,12 +2301,11 @@ one the user set keeps the user's value."
 (ert-deftest nngmail-test-build-info ()
   "`nngmail-build-info' names the version, the source dir, the newest mtime,
 and the files edited after they were loaded (stale)."
-  (require 'nngmail-reload)
   (let* ((dir (make-temp-file "nngmail-build" t))
          (fresh (expand-file-name "nngmail.el" dir))
          (edited (expand-file-name "nngmail-menu.el" dir))
          (now (current-time))
-         (nngmail-reload--load-times nil))
+         (nngmail--load-times nil))
     (unwind-protect
         (progn
           (with-temp-file fresh (insert ";; fresh\n"))
@@ -2269,10 +2314,10 @@ and the files edited after they were loaded (stale)."
           ;; file was written after it was loaded.
           (set-file-times fresh (time-subtract now 120))
           (set-file-times edited now)
-          (setf (alist-get 'nngmail nngmail-reload--load-times) (time-subtract now 60)
-                (alist-get 'nngmail-menu nngmail-reload--load-times) (time-subtract now 60))
-          (cl-letf (((symbol-function 'nngmail-reload-features) (lambda () '(nngmail nngmail-menu)))
-                    ((symbol-function 'nngmail-reload--library-file)
+          (setf (alist-get 'nngmail nngmail--load-times) (time-subtract now 60)
+                (alist-get 'nngmail-menu nngmail--load-times) (time-subtract now 60))
+          (cl-letf (((symbol-function 'nngmail-features) (lambda () '(nngmail nngmail-menu)))
+                    ((symbol-function 'nngmail--library-file)
                      (lambda (f) (expand-file-name (symbol-name f) dir))))
             (let ((info (nngmail-build-info)))
               (message "build info: %s" info)

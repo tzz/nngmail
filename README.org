@@ -497,8 +497,13 @@ Declining leaves you with the normal first sync -- the newest
 offered twice: =gmail (IMAP: fast, whole mailbox or a count)= and
 =gmail (REST: Gmail queries, time windows; ~3,000 msg/min)=.  Over
 IMAP it logs in with the OAuth token nngmail already holds (XOAUTH2,
-so no app password), walks =[Gmail]/All Mail=, then Spam and Trash,
-and files each message exactly as a REST fetch would.  The connections
+so no app password), walks All Mail, then Spam and Trash, and files
+each message exactly as a REST fetch would.  The three mailboxes are
+found by the special-use flags Gmail puts on them in =LIST= (=\\All=,
+=\\Junk=, =\\Trash=), so the account's language and folder prefix do
+not matter (=[Gmail]/All Mail=, =[Google Mail]/Alle Nachrichten=,
+=[Imap]/All Mail= on old accounts); =nngmail-imap-all-mail= and friends
+override that when set.  The connections
 are private to the import and closed at the end; no nnimap server or
 group is created.  IMAP cannot evaluate Gmail search syntax, so the
 IMAP server offers only counts and "all", and asks for no query; time
@@ -508,7 +513,11 @@ IMAP must be enabled for the account (Gmail settings, "Forwarding and
 POP/IMAP").  If it is not, or the connection is refused, the backfill
 says so in a warning, does the same job over REST at REST speed, and
 lists the IMAP server as unavailable for the rest of the session;
-=M-x nngmail-imap-retry= after enabling it.
+=M-x nngmail-imap-retry= after enabling it.  Any other import failure
+is shown as a warning too and logged in =*nngmail-log*=.  The
+first-open offer to import ("the index is empty.  Import the whole
+mailbox now over IMAP?") is made once per session per account;
+=M-x nngmail-backfill= is the way back to it.
 
 The REST path itself is quicker than before: the next listing page is
 requested while the current page's headers are fetched, and each page
@@ -799,6 +808,10 @@ back to the Markdown and then the plain-text export and shows that,
 without the images.
 
 * Commands
+
+- =M-x nngmail-build-info=: one line saying which nngmail code this
+  Emacs runs (version, source directory, newest modification time,
+  files edited after they were loaded).  Paste it into bug reports.
 
 - =M-x nngmail-backfill= — pull older messages into the local index (see
   above).

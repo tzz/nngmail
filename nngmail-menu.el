@@ -57,7 +57,6 @@
 (declare-function nngmail-gdocs-show "nngmail-gdocs")
 (declare-function nngmail-testdrive "nngmail-testdrive")
 (declare-function nngmail-reload "nngmail-reload")
-(declare-function nngmail-build-info "nngmail-reload")
 (declare-function nngmail-restore-token-store "nngmail")
 (declare-function nngmail-background-status "nngmail-background")
 (declare-function nngmail-background-stop "nngmail-background")

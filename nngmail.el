@@ -293,10 +293,74 @@ Defaults to the nngmail server name.")
   db                  ; open sqlite object, see "Persistence"
   header-lru)         ; list of article numbers, most recently used first
 
-(defconst nngmail-version "1.3.2"
+(defconst nngmail-version "1.4.0"
   "The nngmail code version.  Bump on every change that a test drive can see.
-`nngmail-build-info' (nngmail-reload.el) prints it with the source
-dates, so a report says which code produced it.")
+`nngmail-build-info' prints it with the source dates, so a report says
+which code produced it.")
+
+;;;; Which code runs
+
+(defconst nngmail--feature-prefix "nngmail"
+  "Features whose names start with this are nngmail's.")
+
+(defvar nngmail--load-times nil
+  "Alist (FEATURE . TIME) of when each nngmail file was loaded into this Emacs.")
+
+(defun nngmail--note-load (file)
+  "Record the load time of FILE when it is one of nngmail's.
+On `after-load-functions'."
+  (let ((base (file-name-base file)))
+    (when (string-prefix-p nngmail--feature-prefix base)
+      (setf (alist-get (intern base) nngmail--load-times) (current-time)))))
+
+(add-hook 'after-load-functions #'nngmail--note-load)
+;; This file's own load is in progress when the hook is added; note it by hand.
+(when load-file-name (setf (alist-get 'nngmail nngmail--load-times) (current-time)))
+
+(defun nngmail-features ()
+  "The loaded nngmail features, oldest first.
+`features' lists the newest first."
+  (reverse (seq-filter (lambda (f) (string-prefix-p nngmail--feature-prefix (symbol-name f)))
+                       features)))
+
+(defun nngmail--library-file (feature)
+  "The file FEATURE was loaded from, sans extension, or nil."
+  (let ((file (or (locate-library (symbol-name feature))
+                  (symbol-file feature 'provide))))
+    (and file (file-name-sans-extension file))))
+
+;;;###autoload
+(defun nngmail-build-info ()
+  "One line saying which nngmail code this Emacs runs.
+The version, the source directory, the newest source modification
+time, and the files edited on disk after they were loaded -- those run
+old code until `nngmail-reload'.  For test-drive reports and bug
+reports; interactively, shown in the echo area."
+  (interactive)
+  (let* ((loaded (delq nil (mapcar (lambda (f)
+                                     (let ((path (nngmail--library-file f)))
+                                       (and path (cons f path))))
+                                   (nngmail-features))))
+         (dir (and loaded (abbreviate-file-name (file-name-directory (cdar loaded)))))
+         (newest nil) (stale nil))
+    (dolist (lp loaded)
+      (let* ((el (concat (cdr lp) ".el"))
+             (mtime (and (file-exists-p el) (file-attribute-modification-time (file-attributes el))))
+             (load-time (cdr (assq (car lp) nngmail--load-times))))
+        (when (and mtime (or (null newest) (time-less-p newest mtime))) (setq newest mtime))
+        ;; Loaded before the hook existed counts as unknown, not stale.
+        (when (and mtime load-time (time-less-p load-time mtime))
+          (push (symbol-name (car lp)) stale))))
+    (let ((info (format "nngmail %s from %s, sources last modified %s%s"
+                        nngmail-version
+                        (or dir "?")
+                        (if newest (format-time-string "%F %T" newest) "?")
+                        (if stale
+                            (format ".  STALE in this Emacs (edited on disk after loading): %s -- reload before trusting results"
+                                    (mapconcat #'identity (nreverse stale) ", "))
+                          ""))))
+      (when (called-interactively-p 'interactive) (message "%s" info))
+      info)))
 
 (defconst nngmail--api "https://gmail.googleapis.com/gmail/v1/users/me/")
 (defconst nngmail--upload-api "https://gmail.googleapis.com/upload/gmail/v1/users/me/")
@@ -4680,14 +4744,22 @@ mail stays out of Gnus until `M-x nngmail-backfill'."
 
 (defvar nngmail--imap-unavailable-reason)
 
+(defvar nngmail--import-offered nil
+  "Account names whose IMAP import offer was answered (or failed) this session.
+Each sync of an empty index asked again until the index had a history
+id; with a declined or failing import that was every `g' (2026-11-27).
+One answer per session; `M-x nngmail-backfill' is the way back in.")
+
 (defun nngmail--maybe-offer-import (account)
   "On an empty index, offer (or do) a full IMAP import per `nngmail-offer-import'.
-Return non-nil if an import ran.
+Return non-nil if an import ran.  Asks once per session per account.
 ACCOUNT is the nngmail account."
   (when (and nngmail-offer-import
              (not noninteractive)
              (zerop (hash-table-count (nngmail-account-num->id account)))
              (null (nngmail-account-history-id account))
+             (not (member (nngmail-account-name account) nngmail--import-offered))
+             (progn (push (nngmail-account-name account) nngmail--import-offered) t)
              (or (eq nngmail-offer-import 'always)
                  (y-or-n-p
                   (format "Nngmail %s: the index is empty.  Without a full import only the newest %s messages are indexed (M-x nngmail-backfill adds the rest later).  Import the whole mailbox now over IMAP (fast, no API quota, resumable, C-g stops)? "
@@ -4706,6 +4778,19 @@ ACCOUNT is the nngmail account."
                                 (nngmail-account-name account) (cadr err)
                                 (nngmail--fmt-num (or nngmail-initial-limit 0)))
                         :warning)
+       nil)
+      ((nngmail-error error)
+       ;; Anything else (EXAMINE of a mailbox that is not there, a parse
+       ;; error) must be seen: silently falling through to the REST sync
+       ;; left the index empty and the offer repeating (2026-11-27).
+       (nngmail--imap-close)
+       (nngmail--log "%s: IMAP import failed: %s" (nngmail-account-name account)
+                     (error-message-string err))
+       (display-warning 'nngmail
+                        (format "%s: IMAP import failed: %s.  Continuing with the normal first sync (newest %s messages)."
+                                (nngmail-account-name account) (error-message-string err)
+                                (nngmail--fmt-num (or nngmail-initial-limit 0)))
+                        :error)
        nil)
       (quit
        (nngmail--imap-close)
@@ -5843,14 +5928,59 @@ Bigger chunks mean fewer round trips but longer gaps between
 checkpoints and progress updates."
   :type 'integer)
 
-(defcustom nngmail-imap-all-mail "[Gmail]/All Mail"
-  "Gmail's all-mail mailbox in IMAP, in the account's language.
-Spam and Trash are not in it; they are imported from their own
-mailboxes (`nngmail-imap-spam' and `nngmail-imap-trash') when asked."
-  :type 'string)
+(defcustom nngmail-imap-all-mail nil
+  "Gmail's all-mail mailbox in IMAP, or nil to find it by its \\All flag.
+The name depends on the account's language and age (\"[Gmail]/All
+Mail\", \"[Google Mail]/Alle Nachrichten\", \"[Imap]/...\" on old
+accounts); Gmail marks the folder \\All in LIST, which is what nil uses.
+Set a string only when that lookup fails.  Spam and Trash are not in
+it; they are imported from their own mailboxes (`nngmail-imap-spam' and
+`nngmail-imap-trash') when asked."
+  :type '(choice (const :tag "Find by the \\All flag" nil) string))
 
-(defcustom nngmail-imap-spam "[Gmail]/Spam" "Gmail's spam mailbox in IMAP." :type 'string)
-(defcustom nngmail-imap-trash "[Gmail]/Trash" "Gmail's trash mailbox in IMAP." :type 'string)
+(defcustom nngmail-imap-spam nil
+  "Gmail's spam mailbox in IMAP, or nil to find it by its \\Junk flag."
+  :type '(choice (const :tag "Find by the \\Junk flag" nil) string))
+
+(defcustom nngmail-imap-trash nil
+  "Gmail's trash mailbox in IMAP, or nil to find it by its \\Trash flag."
+  :type '(choice (const :tag "Find by the \\Trash flag" nil) string))
+
+(defvar nngmail--imap-special-mailboxes nil
+  "Alist (FLAG . MAILBOX) from the last LIST on the open connection.
+FLAG is \"\\All\", \"\\Junk\" or \"\\Trash\".  Cleared by `nngmail--imap-close',
+so a connection to another account lists again.")
+
+(defun nngmail--imap-special-mailboxes ()
+  "LIST the mailboxes on the current IMAP connection; return (FLAG . NAME) pairs.
+Gmail flags its system folders with RFC 6154 special-use attributes
+\(\\All, \\Junk, \\Trash, \\Sent, \\Drafts, \\Flagged), in any language.
+Names come back decoded from modified UTF-7."
+  (let ((result (nnimap-command "LIST \"\" \"*\"")))
+    (unless (car result)
+      (signal 'nngmail-error (list (format "IMAP LIST failed: %s" (nngmail--imap-last-line)))))
+    (let (pairs)
+      (dolist (line (cdr result))
+        ;; each line: ("LIST" (flags...) "/" "name")
+        (pcase line
+          (`("LIST" ,flags ,_sep ,name)
+           (dolist (flag (if (listp flags) flags (list flags)))
+             (when (and (stringp flag) (member (upcase flag) '("\\ALL" "\\JUNK" "\\TRASH")))
+               (push (cons (concat "\\" (capitalize (substring (upcase flag) 1)))
+                           (utf7-decode name t))
+                     pairs))))))
+      (setq nngmail--imap-special-mailboxes (nreverse pairs)))))
+
+(defun nngmail--imap-mailbox (kind)
+  "The IMAP name of Gmail's KIND mailbox: `all', `spam' or `trash'.
+The option for KIND when set, else the folder Gmail flags for it."
+  (or (pcase kind ('all nngmail-imap-all-mail) ('spam nngmail-imap-spam) ('trash nngmail-imap-trash))
+      (let ((flag (pcase kind ('all "\\All") ('spam "\\Junk") ('trash "\\Trash"))))
+        (cdr (assoc flag (or nngmail--imap-special-mailboxes (nngmail--imap-special-mailboxes)))))
+      (signal 'nngmail-error
+              (list (format "Cannot find Gmail's %s mailbox over IMAP (no %s flag in LIST); set `nngmail-imap-%s'"
+                            kind (pcase kind ('all "\\All") ('spam "\\Junk") ('trash "\\Trash"))
+                            (pcase kind ('all "all-mail") ('spam "spam") ('trash "trash")))))))
 
 (defvar nngmail--imap-buffer nil
   "Process buffer of the primary IMAP bulk-import connection, or nil.
@@ -5985,7 +6115,8 @@ open; with EXTRA non-nil, always opens a new one and records it in
                                (cons nngmail--imap-buffer nngmail--imap-extra-buffers)))))
     (nngmail--imap-close-buffer nngmail--imap-buffer)
     (mapc #'nngmail--imap-close-buffer nngmail--imap-extra-buffers)
-    (setq nngmail--imap-buffer nil
+    (setq nngmail--imap-special-mailboxes nil
+          nngmail--imap-buffer nil
           nngmail--imap-extra-buffers nil)
     (when (> n 0)
       (nngmail--log "IMAP connection%s closed" (if (= n 1) "" (format "s (%d)" n))))))
@@ -6658,11 +6789,12 @@ All Mail first; Spam and Trash too when WITH-SPAM-TRASH."
   (let ((total 0))
     (unwind-protect
         (progn
-          (cl-incf total (nngmail--imap-import-mailbox account nngmail-imap-all-mail count
+          (cl-incf total (nngmail--imap-import-mailbox account (nngmail--imap-mailbox 'all) count
                                                        phase newest-first))
           (when with-spam-trash
-            (dolist (mb (list nngmail-imap-spam nngmail-imap-trash))
-              (cl-incf total (nngmail--imap-import-mailbox account mb nil phase newest-first)))))
+            (dolist (kind '(spam trash))
+              (cl-incf total (nngmail--imap-import-mailbox account (nngmail--imap-mailbox kind)
+                                                           nil phase newest-first)))))
       (nngmail--imap-close))
     total))
 
@@ -6684,9 +6816,10 @@ nngmail's processing; if this is slow, it is the link or Gmail."
     (unwind-protect
         (with-current-buffer (nngmail--imap-open account)
           (pcase-let* ((t0 (float-time))
-                       (`(,exists . ,uidnext) (nngmail--imap-examine nngmail-imap-all-mail)))
+                       (all-mail (nngmail--imap-mailbox 'all))
+                       (`(,exists . ,uidnext) (nngmail--imap-examine all-mail)))
             (push (format "EXAMINE %s: %s messages, UIDNEXT %s, %.2fs"
-                          nngmail-imap-all-mail (nngmail--fmt-num exists) uidnext (- (float-time) t0))
+                          all-mail (nngmail--fmt-num exists) uidnext (- (float-time) t0))
                   report)
             ;; Three ranges: newest, middle, oldest.
             (dolist (start (list (max 1 (- uidnext chunk)) (max 1 (/ uidnext 2)) 1))
