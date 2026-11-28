@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Teodor Zlatanov
 
 ;; Author: Teodor Zlatanov <tzz@lifelogs.com>
-;; Version: 1.3.2
+;; Version: 1.4.2
 ;; Package-Requires: ((emacs "29.1") (oauth2 "0.19"))
 ;; Emacs must be built with SQLite (--with-sqlite3); see `nngmail--require-sqlite'.
 ;; Keywords: mail, news, gnus
@@ -293,7 +293,7 @@ Defaults to the nngmail server name.")
   db                  ; open sqlite object, see "Persistence"
   header-lru)         ; list of article numbers, most recently used first
 
-(defconst nngmail-version "1.4.1"
+(defconst nngmail-version "1.4.2"
   "The nngmail code version.  Bump on every change that a test drive can see.
 `nngmail-build-info' prints it with the source dates, so a report says
 which code produced it.")
@@ -306,15 +306,63 @@ which code produced it.")
 (defvar nngmail--load-times nil
   "Alist (FEATURE . TIME) of when each nngmail file was loaded into this Emacs.")
 
+(defvar nngmail--option-standards nil
+  "Alist (OPTION . DEFAULT) of every nngmail user option, as last loaded.
+The default each option had in the code that is running.  Taken after
+every load of an nngmail file (`nngmail--note-load'), so a later load
+of newer code can tell a default that changed in the source from a
+value the user chose: see `nngmail--adopt-new-defaults'.")
+
+(defun nngmail--option-standards ()
+  "Alist (OPTION . DEFAULT) of every bound nngmail user option now defined."
+  (let (out)
+    (mapatoms (lambda (sym)
+                (when (and (string-prefix-p nngmail--feature-prefix (symbol-name sym))
+                           (get sym 'standard-value)
+                           (boundp sym))
+                  (push (cons sym (ignore-errors (eval (car (get sym 'standard-value)) t))) out))))
+    out))
+
+(defun nngmail--adopt-new-defaults ()
+  "Give options whose default changed since the last load the new default.
+A `defcustom' re-evaluated by `load' leaves a bound variable alone, so
+a changed default in the source does not reach a running session by
+itself; with `[Gmail]/All Mail' still in `nngmail-imap-all-mail' after
+a pull that made it nil, an IMAP import failed on a renamed folder
+\(2026-11-27).  An option is updated only when its value still equals
+the default it was loaded with, kept in the variable
+`nngmail--option-standards': the user never set it, so the new default
+is what a fresh start would give.  A customized or `setq'd value is
+left alone.  Return the symbols updated.
+Runs from `nngmail--note-load' after every load of an nngmail file, so
+it covers the reloader, `load-file' and `eval-buffer' alike."
+  (let (updated)
+    (pcase-dolist (`(,sym . ,old) nngmail--option-standards)
+      (when (and (boundp sym) (get sym 'standard-value))
+        (let ((new (ignore-errors (eval (car (get sym 'standard-value)) t))))
+          (when (and (not (equal old new))
+                     (equal (symbol-value sym) old)
+                     (not (get sym 'saved-value))
+                     (not (get sym 'customized-value)))
+            (set-default sym new)
+            (push sym updated)))))
+    (setq nngmail--option-standards (nngmail--option-standards))
+    (when updated
+      (nngmail--log "load: new defaults adopted for %s" (mapconcat #'symbol-name updated ", ")))
+    updated))
+
 (defun nngmail--note-load (file)
-  "Record the load time of FILE when it is one of nngmail's.
+  "Record the load time of FILE when it is one of nngmail's; adopt new defaults.
 On `after-load-functions'."
   (let ((base (file-name-base file)))
     (when (string-prefix-p nngmail--feature-prefix base)
-      (setf (alist-get (intern base) nngmail--load-times) (current-time)))))
+      (setf (alist-get (intern base) nngmail--load-times) (current-time))
+      (nngmail--adopt-new-defaults))))
 
 (add-hook 'after-load-functions #'nngmail--note-load)
 ;; This file's own load is in progress when the hook is added; note it by hand.
+;; `nngmail--note-load' runs for it too once the load ends, and takes the
+;; option snapshot then, with every option of this file defined.
 (when load-file-name (setf (alist-get 'nngmail nngmail--load-times) (current-time)))
 
 (defun nngmail-features ()
@@ -5958,41 +6006,65 @@ it; they are imported from their own mailboxes (`nngmail-imap-spam' and
   "Gmail's trash mailbox in IMAP, or nil to find it by its \\Trash flag."
   :type '(choice (const :tag "Find by the \\Trash flag" nil) string))
 
-(defvar nngmail--imap-special-mailboxes nil
-  "Alist (FLAG . MAILBOX) from the last LIST on the open connection.
-FLAG is \"\\All\", \"\\Junk\" or \"\\Trash\".  Cleared by `nngmail--imap-close',
-so a connection to another account lists again.")
+(defvar nngmail--imap-mailboxes nil
+  "The LIST of the open IMAP connection: (NAME . FLAGS) per mailbox, or nil.
+NAME is decoded from modified UTF-7; FLAGS are the attribute strings as
+Gmail sent them (\"\\HasNoChildren\", \"\\All\", ...).  Cleared by
+`nngmail--imap-close', so a connection to another account lists again.")
 
-(defun nngmail--imap-special-mailboxes ()
-  "LIST the mailboxes on the current IMAP connection; return (FLAG . NAME) pairs.
-Gmail flags its system folders with RFC 6154 special-use attributes
-\(\\All, \\Junk, \\Trash, \\Sent, \\Drafts, \\Flagged), in any language.
-Names come back decoded from modified UTF-7."
+(defun nngmail--imap-mailboxes ()
+  "LIST every mailbox on the current IMAP connection; return (NAME . FLAGS) pairs.
+The list is kept in the variable `nngmail--imap-mailboxes' until the
+connection closes.  Gmail flags its system folders with RFC 6154
+special-use attributes (\\All, \\Junk, \\Trash, \\Sent, \\Drafts,
+\\Flagged), in any language; the label folders carry only
+\\HasChildren / \\HasNoChildren."
   (let ((result (nnimap-command "LIST \"\" \"*\"")))
     (unless (car result)
       (signal 'nngmail-error (list (format "IMAP LIST failed: %s" (nngmail--imap-last-line)))))
-    (let (pairs)
+    (let (boxes)
       (dolist (line (cdr result))
         ;; each line: ("LIST" (flags...) "/" "name")
         (pcase line
           (`("LIST" ,flags ,_sep ,name)
-           (dolist (flag (if (listp flags) flags (list flags)))
-             (when (and (stringp flag) (member (upcase flag) '("\\ALL" "\\JUNK" "\\TRASH")))
-               (push (cons (concat "\\" (capitalize (substring (upcase flag) 1)))
-                           (utf7-decode name t))
-                     pairs))))))
-      (setq nngmail--imap-special-mailboxes (nreverse pairs)))))
+           (push (cons (utf7-decode name t) (if (listp flags) flags (list flags))) boxes))))
+      (setq nngmail--imap-mailboxes (nreverse boxes)))))
+
+(defconst nngmail--imap-kind-flags '((all . "\\All") (spam . "\\Junk") (trash . "\\Trash"))
+  "The special-use flag Gmail puts on each mailbox kind.")
+
+(defun nngmail--imap-flagged-mailbox (flag)
+  "The name of the listed mailbox carrying special-use FLAG, or nil."
+  (car (seq-find (lambda (box)
+                  (seq-some (lambda (f) (and (stringp f) (string-equal-ignore-case f flag)))
+                            (cdr box)))
+                (or nngmail--imap-mailboxes (nngmail--imap-mailboxes)))))
 
 (defun nngmail--imap-mailbox (kind)
   "The IMAP name of Gmail's KIND mailbox: `all', `spam' or `trash'.
-The option for KIND when set, else the folder Gmail flags for it."
-  (or (pcase kind ('all nngmail-imap-all-mail) ('spam nngmail-imap-spam) ('trash nngmail-imap-trash))
-      (let ((flag (pcase kind ('all "\\All") ('spam "\\Junk") ('trash "\\Trash"))))
-        (cdr (assoc flag (or nngmail--imap-special-mailboxes (nngmail--imap-special-mailboxes)))))
-      (signal 'nngmail-error
-              (list (format "Cannot find Gmail's %s mailbox over IMAP (no %s flag in LIST); set `nngmail-imap-%s'"
-                            kind (pcase kind ('all "\\All") ('spam "\\Junk") ('trash "\\Trash"))
-                            (pcase kind ('all "all-mail") ('spam "spam") ('trash "trash")))))))
+The option for KIND when it names a mailbox the server lists, else the
+folder Gmail flags for it.  An option naming a folder that is not there
+is skipped with a log line, so an old default such as \"[Gmail]/All
+Mail\" cannot stop an import on an account that calls it something
+else.  When neither is found the error says what the server listed:
+most often Gmail's \"Show in IMAP\" box for that system label is off."
+  (let* ((option (pcase kind
+                   ('all 'nngmail-imap-all-mail) ('spam 'nngmail-imap-spam) ('trash 'nngmail-imap-trash)))
+         (wanted (symbol-value option))
+         (flag (alist-get kind nngmail--imap-kind-flags))
+         (listed (or nngmail--imap-mailboxes (nngmail--imap-mailboxes))))
+    (or (and wanted (assoc wanted listed) wanted)
+        (let ((found (nngmail--imap-flagged-mailbox flag)))
+          (when (and wanted found)
+            (nngmail--log "IMAP: `%s' is %S, which the server does not list; using %s (flag %s) instead"
+                          option wanted found flag))
+          found)
+        (signal 'nngmail-error
+                (list (format "Cannot find Gmail's %s mailbox over IMAP: %sno folder has the %s flag.  In Gmail, Settings > Labels > System labels, turn on \"Show in IMAP\" for it; or set `%s'.  The server lists: %s"
+                              kind
+                              (if wanted (format "%S is not there and " wanted) "")
+                              flag option
+                              (mapconcat #'car listed ", ")))))))
 
 (defvar nngmail--imap-buffer nil
   "Process buffer of the primary IMAP bulk-import connection, or nil.
@@ -6127,7 +6199,7 @@ open; with EXTRA non-nil, always opens a new one and records it in
                                (cons nngmail--imap-buffer nngmail--imap-extra-buffers)))))
     (nngmail--imap-close-buffer nngmail--imap-buffer)
     (mapc #'nngmail--imap-close-buffer nngmail--imap-extra-buffers)
-    (setq nngmail--imap-special-mailboxes nil
+    (setq nngmail--imap-mailboxes nil
           nngmail--imap-buffer nil
           nngmail--imap-extra-buffers nil)
     (when (> n 0)

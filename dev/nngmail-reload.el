@@ -129,41 +129,10 @@ pixels.  `clear-image-cache' on all frames covers the latter."
 (declare-function nngmail--job-set-state "nngmail-background")
 (declare-function nngmail-background-kick "nngmail-background")
 
-(defun nngmail-reload--option-standards ()
-  "Alist (SYMBOL . STANDARD-VALUE) of every nngmail user option now defined.
-Taken before a reload; `nngmail-reload--adopt-new-defaults' compares."
-  (let (out)
-    (mapatoms (lambda (sym)
-                (when (and (string-prefix-p nngmail-reload--feature-prefix (symbol-name sym))
-                           (get sym 'standard-value)
-                           (boundp sym))
-                  (push (cons sym (ignore-errors (eval (car (get sym 'standard-value)) t))) out))))
-    out))
-
-(defun nngmail-reload--adopt-new-defaults (before)
-  "After a reload, give options whose default changed the new default.
-BEFORE is `nngmail-reload--option-standards' from before the load.  A
-`defcustom' re-evaluated by `load' leaves a bound variable alone, so a
-changed default in the source would not reach a running session.  An
-option is updated only when its value still equals the OLD default: the
-user never set it, so the new default is what they would get on a
-fresh start.  A customized or `setq'd value is left as it is.  Return
-the symbols updated."
-  (let (updated)
-    (pcase-dolist (`(,sym . ,old) before)
-      (when (and (boundp sym) (get sym 'standard-value))
-        (let ((new (ignore-errors (eval (car (get sym 'standard-value)) t))))
-          (when (and (not (equal old new))
-                     (equal (symbol-value sym) old)
-                     (not (get sym 'saved-value))
-                     (not (get sym 'customized-value)))
-            (set-default sym new)
-            (push sym updated)))))
-    (when updated
-      (when (fboundp 'nngmail--log)
-        (funcall 'nngmail--log "reload: new defaults adopted for %s"
-                 (mapconcat #'symbol-name updated ", "))))
-    updated))
+;; Options whose default changed in the source take the new default on
+;; load; that lives in nngmail.el (`nngmail--adopt-new-defaults', on
+;; `after-load-functions') since 1.4.2, so a `load-file' by hand gets it
+;; too, not only this reloader.
 
 (defun nngmail-reload--cancel-heartbeat ()
   "Cancel the idle heartbeat timer before its defvar is re-evaluated."
@@ -273,19 +242,17 @@ VERBOSE lists each file as it loads."
     ;; the feature they wait for, with whatever stale closures they
     ;; captured.  Drop the entries that nngmail files registered.
     (nngmail-reload--forget-after-load-forms)
-    (let ((standards (nngmail-reload--option-standards)))
-      (dolist (feature (nngmail-reload-features))
-        ;; the .el by name: a bare name could hand `load' a stale .eln
-        (let ((file (nngmail--source-file feature)))
-          (if (null file)
-              (push (cons feature "no .el found") failed)
-            (condition-case err
-                (progn
-                  (load file nil (not verbose))
-                  (cl-incf loaded))
-              (error
-               (push (cons feature (error-message-string err)) failed))))))
-      (nngmail-reload--adopt-new-defaults standards))
+    (dolist (feature (nngmail-reload-features))
+      ;; the .el by name: a bare name could hand `load' a stale .eln
+      (let ((file (nngmail--source-file feature)))
+        (if (null file)
+            (push (cons feature "no .el found") failed)
+          (condition-case err
+              (progn
+                (load file nil (not verbose))
+                (cl-incf loaded))
+            (error
+             (push (cons feature (error-message-string err)) failed))))))
     ;; Fix-ups that a plain load leaves behind.
     (when (fboundp 'nngmail--upgrade-all-accounts)
       (funcall 'nngmail--upgrade-all-accounts))

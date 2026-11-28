@@ -2046,10 +2046,16 @@ again on the next sync."
           (should (string-match-p "IMAP import failed: .*Unknown Mailbox" warned)))))))
 
 (ert-deftest nngmail-test-imap-special-mailboxes ()
-  "Gmail's system folders are found by their special-use flags, in any language."
-  (let ((nngmail--imap-special-mailboxes nil)
-        (nngmail-imap-all-mail nil) (nngmail-imap-spam nil) (nngmail-imap-trash nil))
-    (cl-letf (((symbol-function 'nnimap-command)
+  "Gmail's system folders are found by their special-use flags, in any language.
+An option naming a folder the server does not list is skipped, with a
+log line; when nothing carries the flag the error names Gmail's \"Show
+in IMAP\" setting and lists what the server has."
+  (let ((nngmail--imap-mailboxes nil)
+        (nngmail-imap-all-mail nil) (nngmail-imap-spam nil) (nngmail-imap-trash nil)
+        (logged nil))
+    (cl-letf (((symbol-function 'nngmail--log)
+               (lambda (fmt &rest args) (push (apply #'format fmt args) logged)))
+              ((symbol-function 'nnimap-command)
                (lambda (&rest _)
                  ;; what nnimap-command returns for a Gmail LIST, old-style account
                  '(t ("LIST" ("\\HasNoChildren") "/" "INBOX")
@@ -2061,14 +2067,41 @@ again on the next sync."
       (should (equal "[Imap]/All Mail" (nngmail--imap-mailbox 'all)))
       (should (equal "[Imap]/Spam" (nngmail--imap-mailbox 'spam)))
       (should (equal "[Imap]/Trash" (nngmail--imap-mailbox 'trash)))
-      ;; the option wins when set
-      (let ((nngmail-imap-all-mail "[Gmail]/Alle Nachrichten"))
-        (should (equal "[Gmail]/Alle Nachrichten" (nngmail--imap-mailbox 'all)))))
-    ;; no \\All flag anywhere: a clear error naming the option
-    (setq nngmail--imap-special-mailboxes nil)
-    (cl-letf (((symbol-function 'nnimap-command)
-               (lambda (&rest _) '(t ("LIST" ("\\HasNoChildren") "/" "INBOX")))))
-      (should-error (nngmail--imap-mailbox 'all) :type 'nngmail-error))))
+      (should-not logged)
+      ;; the option wins when the server lists that folder
+      (let ((nngmail-imap-spam "[Imap]/Spam"))
+        (should (equal "[Imap]/Spam" (nngmail--imap-mailbox 'spam))))
+      ;; an option naming an absent folder (the pre-1.4.0 default, say)
+      ;; gives way to the flagged folder, and says so once in the log
+      (let ((nngmail-imap-all-mail "[Gmail]/All Mail"))
+        (should (equal "[Imap]/All Mail" (nngmail--imap-mailbox 'all)))
+        (should (= 1 (length logged)))
+        (should (string-match-p "nngmail-imap-all-mail.*\\[Gmail\\]/All Mail.*not list.*\\[Imap\\]/All Mail"
+                                (car logged))))
+      ;; a LIST is sent once per connection
+      (let ((lists 0))
+        (cl-letf (((symbol-function 'nnimap-command)
+                   (lambda (&rest _) (cl-incf lists) '(t))))
+          (nngmail--imap-mailbox 'trash)
+          (should (= 0 lists)))))
+    ;; All Mail hidden from IMAP (his m6mini account, 2026-11-27): no \\All
+    ;; flag anywhere; the error names the setting and lists the folders
+    (setq nngmail--imap-mailboxes nil)
+    (cl-letf (((symbol-function 'nngmail--log) #'ignore)
+              ((symbol-function 'nnimap-command)
+               (lambda (&rest _)
+                 '(t ("LIST" ("\\HasNoChildren") "/" "INBOX")
+                     ("LIST" ("\\HasNoChildren") "/" "Trash")
+                     ("LIST" ("\\HasChildren" "\\Noselect") "/" "[Gmail]")
+                     ("LIST" ("\\HasNoChildren" "\\Junk") "/" "[Gmail]/Spam")))))
+      (let ((nngmail-imap-all-mail "[Gmail]/All Mail"))
+        (let ((err (should-error (nngmail--imap-mailbox 'all) :type 'nngmail-error)))
+          (should (string-match-p "\"\\[Gmail\\]/All Mail\" is not there" (cadr err)))
+          (should (string-match-p "Show in IMAP" (cadr err)))
+          (should (string-match-p "INBOX, Trash, \\[Gmail\\], \\[Gmail\\]/Spam" (cadr err)))))
+      ;; a plain "Trash" label is not Gmail's trash: no \\Trash flag
+      (should-error (nngmail--imap-mailbox 'trash) :type 'nngmail-error)
+      (should (equal "[Gmail]/Spam" (nngmail--imap-mailbox 'spam))))))
 
 (ert-deftest nngmail-test-reload ()
   "`nngmail-reload' reloads the nngmail features, upgrades stale account
@@ -2277,28 +2310,53 @@ copy restores it under the passphrase the user types."
       (should-not answers))))
 
 
-(ert-deftest nngmail-test-reload-adopts-changed-defaults ()
-  "An option still at its old default takes a new default after a reload;
-one the user set keeps the user's value."
-  (require 'nngmail-reload)
-  (defcustom nngmail-test--opt-a '(1 2) "A." :type 'sexp)
-  (defcustom nngmail-test--opt-b '(1 2) "B." :type 'sexp)
-  (defcustom nngmail-test--opt-c 'same "C." :type 'sexp)
-  (unwind-protect
-      (progn
-        (setq nngmail-test--opt-b '(9))        ; the user changed B
-        (let ((before (nngmail-reload--option-standards)))
-          (should (assq 'nngmail-test--opt-a before))
-          ;; "Reload": the defaults in the source changed for A and B.
-          (put 'nngmail-test--opt-a 'standard-value '('(1 2 3)))
-          (put 'nngmail-test--opt-b 'standard-value '('(1 2 3)))
-          (let ((updated (nngmail-reload--adopt-new-defaults before)))
-            (should (equal '(nngmail-test--opt-a) updated))
-            (should (equal '(1 2 3) nngmail-test--opt-a))
-            (should (equal '(9) nngmail-test--opt-b))
-            (should (eq 'same nngmail-test--opt-c)))))
-    (dolist (s '(nngmail-test--opt-a nngmail-test--opt-b nngmail-test--opt-c))
-      (makunbound s) (put s 'standard-value nil))))
+(ert-deftest nngmail-test-load-adopts-changed-defaults ()
+  "An option still at its old default takes a new default when newer code
+loads, by `load' of a file as much as by `nngmail-reload'; one the user
+set keeps the user's value.  The live case: `nngmail-imap-all-mail' kept
+\"[Gmail]/All Mail\" after a pull that made the default nil, because the
+old reloader ran once more and a `load-file' by hand had no such pass."
+  (let* ((dir (make-temp-file "nngmail-opts" t))
+         (file (expand-file-name "nngmail-optstest.el" dir))
+         (write (lambda (a b c)
+                  (with-temp-file file
+                    (insert (format "(defcustom nngmail-optstest-a %S \"A.\" :type 'sexp)\n" a)
+                            (format "(defcustom nngmail-optstest-b %S \"B.\" :type 'sexp)\n" b)
+                            (format "(defcustom nngmail-optstest-c %S \"C.\" :type 'sexp)\n" c)
+                            "(provide 'nngmail-optstest)\n"))))
+         (logged nil)
+         (nngmail--option-standards nngmail--option-standards))
+    (unwind-protect
+        (cl-letf (((symbol-function 'nngmail--log)
+                   (lambda (fmt &rest args) (push (apply #'format fmt args) logged))))
+          ;; first load: the "old" source
+          (funcall write ''(1 2) ''(1 2) ''same)
+          (load file nil t)
+          (should (equal '(1 2) nngmail-optstest-a))
+          (should (equal '(1 2) (alist-get 'nngmail-optstest-a nngmail--option-standards)))
+          (should-not logged)
+          (setq nngmail-optstest-b '(9))        ; the user changed B
+          ;; "git pull": the defaults changed for A and B; plain `load'
+          (funcall write ''(1 2 3) ''(1 2 3) ''same)
+          (load file nil t)
+          (should (equal '(1 2 3) nngmail-optstest-a))
+          (should (equal '(9) nngmail-optstest-b))
+          (should (eq 'same nngmail-optstest-c))
+          (should (equal '(1 2 3) (alist-get 'nngmail-optstest-a nngmail--option-standards)))
+          (should (= 1 (length logged)))
+          (should (string-match-p "adopted for nngmail-optstest-a$" (car logged)))
+          ;; the same file again: nothing changed, nothing adopted
+          (load file nil t)
+          (should (= 1 (length logged)))
+          ;; a customized value is not touched even when at the old default
+          (funcall write ''(1 2 3) ''(1 2 3) ''other)
+          (put 'nngmail-optstest-c 'saved-value '('same))
+          (load file nil t)
+          (should (eq 'same nngmail-optstest-c)))
+      (dolist (s '(nngmail-optstest-a nngmail-optstest-b nngmail-optstest-c))
+        (makunbound s) (put s 'standard-value nil) (put s 'saved-value nil))
+      (setq features (delq 'nngmail-optstest features))
+      (delete-directory dir t))))
 
 (ert-deftest nngmail-test-build-info ()
   "`nngmail-build-info' names the version, the source dir, the newest mtime,
