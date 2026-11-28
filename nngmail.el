@@ -6060,7 +6060,7 @@ most often Gmail's \"Show in IMAP\" box for that system label is off."
                           option wanted found flag))
           found)
         (signal 'nngmail-error
-                (list (format "Cannot find Gmail's %s mailbox over IMAP: %sno folder has the %s flag.  In Gmail, Settings > Labels > System labels, turn on \"Show in IMAP\" for it; or set `%s'.  The server lists: %s"
+                (list (format "Cannot find Gmail's %s mailbox over IMAP: %sno folder has the %s flag.  In Gmail's web UI: gear > See all settings > Labels > System labels, check \"Show in IMAP\" on that row (see the README, Backfill); or set `%s'.  The server lists: %s"
                               kind
                               (if wanted (format "%S is not there and " wanted) "")
                               flag option

@@ -514,16 +514,27 @@ IMAP must be enabled for the account (Gmail settings, "Forwarding and
 POP/IMAP").  If it is not, or the connection is refused, the backfill
 says so in a warning, does the same job over REST at REST speed, and
 lists the IMAP server as unavailable for the rest of the session;
-=M-x nngmail-imap-retry= after enabling it.  Each system folder must
-also be visible to IMAP: Gmail settings, "Labels", "System labels",
-the "Show in IMAP" box next to All Mail (and Spam, Trash).  An account
-that hides All Mail lists no =\\All= folder, and the import stops
-with an error that says so and names the folders it did see.  Any
-other import failure is shown as a warning too and logged in
-=*nngmail-log*=.  The
-first-open offer to import ("the index is empty.  Import the whole
-mailbox now over IMAP?") is made once per session per account;
-=M-x nngmail-backfill= is the way back to it.
+=M-x nngmail-imap-retry= after enabling it.
+
+Each system folder must also be visible to IMAP.  An account that
+hides All Mail lists no =\\All= folder, and the import stops with an
+error that says so and names the folders it did see.  To show it, in
+the Gmail web UI for that account:
+
+1. Click the gear (top right), then *See all settings*.
+2. Open the *Labels* tab (direct link:
+   https://mail.google.com/mail/u/0/#settings/labels; use =u/1= and so
+   on for a second signed-in account).
+3. In *System labels* at the top, on the *All Mail* row, check *Show
+   in IMAP*.  Do the same on the *Trash* row if Trash is to be
+   imported.  Spam is shown by default.
+
+There is no Save button on that page; the change applies to the next
+IMAP =LIST=, so a new =M-x nngmail-backfill= finds the folder at once.
+Any other import failure is shown as a warning too and logged in
+=*nngmail-log*=.  The first-open offer to import ("the index is empty.
+Import the whole mailbox now over IMAP?") is made once per session per
+account; =M-x nngmail-backfill= is the way back to it.
 
 The REST path itself is quicker than before: the next listing page is
 requested while the current page's headers are fetched, and each page
