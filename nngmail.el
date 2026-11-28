@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Teodor Zlatanov
 
 ;; Author: Teodor Zlatanov <tzz@lifelogs.com>
-;; Version: 1.4.2
+;; Version: 1.4.3
 ;; Package-Requires: ((emacs "29.1") (oauth2 "0.19"))
 ;; Emacs must be built with SQLite (--with-sqlite3); see `nngmail--require-sqlite'.
 ;; Keywords: mail, news, gnus
@@ -293,7 +293,7 @@ Defaults to the nngmail server name.")
   db                  ; open sqlite object, see "Persistence"
   header-lru)         ; list of article numbers, most recently used first
 
-(defconst nngmail-version "1.4.2"
+(defconst nngmail-version "1.4.3"
   "The nngmail code version.  Bump on every change that a test drive can see.
 `nngmail-build-info' prints it with the source dates, so a report says
 which code produced it.")
@@ -6012,36 +6012,42 @@ NAME is decoded from modified UTF-7; FLAGS are the attribute strings as
 Gmail sent them (\"\\HasNoChildren\", \"\\All\", ...).  Cleared by
 `nngmail--imap-close', so a connection to another account lists again.")
 
-(defun nngmail--imap-mailboxes ()
-  "LIST every mailbox on the current IMAP connection; return (NAME . FLAGS) pairs.
-The list is kept in the variable `nngmail--imap-mailboxes' until the
-connection closes.  Gmail flags its system folders with RFC 6154
-special-use attributes (\\All, \\Junk, \\Trash, \\Sent, \\Drafts,
-\\Flagged), in any language; the label folders carry only
-\\HasChildren / \\HasNoChildren."
-  (let ((result (nnimap-command "LIST \"\" \"*\"")))
-    (unless (car result)
-      (signal 'nngmail-error (list (format "IMAP LIST failed: %s" (nngmail--imap-last-line)))))
-    (let (boxes)
-      (dolist (line (cdr result))
-        ;; each line: ("LIST" (flags...) "/" "name")
-        (pcase line
-          (`("LIST" ,flags ,_sep ,name)
-           (push (cons (utf7-decode name t) (if (listp flags) flags (list flags))) boxes))))
-      (setq nngmail--imap-mailboxes (nreverse boxes)))))
+(defun nngmail--imap-mailboxes (account)
+  "LIST every mailbox of ACCOUNT over IMAP; return (NAME . FLAGS) pairs.
+Sent on the primary connection, opened if needed, and kept in the
+variable `nngmail--imap-mailboxes' until that connection closes.
+Gmail flags its system folders with RFC 6154 special-use attributes
+\(\\All, \\Junk, \\Trash, \\Sent, \\Drafts, \\Flagged), in any
+language; the label folders carry only \\HasChildren / \\HasNoChildren."
+  (or nngmail--imap-mailboxes
+      ;; `nnimap-command' erases and reads the current buffer: it must be
+      ;; the connection's, not the caller's (*Group* is read-only, and
+      ;; this used to signal "Buffer is read-only" from there, 2026-11-28).
+      (with-current-buffer (nngmail--imap-open account)
+        (let ((result (nnimap-command "LIST \"\" \"*\"")))
+          (unless (car result)
+            (signal 'nngmail-error (list (format "IMAP LIST failed: %s" (nngmail--imap-last-line)))))
+          (let (boxes)
+            (dolist (line (cdr result))
+              ;; each line: ("LIST" (flags...) "/" "name")
+              (pcase line
+                (`("LIST" ,flags ,_sep ,name)
+                 (push (cons (utf7-decode name t) (if (listp flags) flags (list flags))) boxes))))
+            (setq nngmail--imap-mailboxes (nreverse boxes)))))))
 
 (defconst nngmail--imap-kind-flags '((all . "\\All") (spam . "\\Junk") (trash . "\\Trash"))
   "The special-use flag Gmail puts on each mailbox kind.")
 
-(defun nngmail--imap-flagged-mailbox (flag)
-  "The name of the listed mailbox carrying special-use FLAG, or nil."
+(defun nngmail--imap-flagged-mailbox (listed flag)
+  "The name of the mailbox in LISTED carrying special-use FLAG, or nil.
+LISTED is what the function `nngmail--imap-mailboxes' returned."
   (car (seq-find (lambda (box)
                   (seq-some (lambda (f) (and (stringp f) (string-equal-ignore-case f flag)))
                             (cdr box)))
-                (or nngmail--imap-mailboxes (nngmail--imap-mailboxes)))))
+                listed)))
 
-(defun nngmail--imap-mailbox (kind)
-  "The IMAP name of Gmail's KIND mailbox: `all', `spam' or `trash'.
+(defun nngmail--imap-mailbox (account kind)
+  "The IMAP name of ACCOUNT's Gmail KIND mailbox: `all', `spam' or `trash'.
 The option for KIND when it names a mailbox the server lists, else the
 folder Gmail flags for it.  An option naming a folder that is not there
 is skipped with a log line, so an old default such as \"[Gmail]/All
@@ -6052,9 +6058,9 @@ most often Gmail's \"Show in IMAP\" box for that system label is off."
                    ('all 'nngmail-imap-all-mail) ('spam 'nngmail-imap-spam) ('trash 'nngmail-imap-trash)))
          (wanted (symbol-value option))
          (flag (alist-get kind nngmail--imap-kind-flags))
-         (listed (or nngmail--imap-mailboxes (nngmail--imap-mailboxes))))
+         (listed (nngmail--imap-mailboxes account)))
     (or (and wanted (assoc wanted listed) wanted)
-        (let ((found (nngmail--imap-flagged-mailbox flag)))
+        (let ((found (nngmail--imap-flagged-mailbox listed flag)))
           (when (and wanted found)
             (nngmail--log "IMAP: `%s' is %S, which the server does not list; using %s (flag %s) instead"
                           option wanted found flag))
@@ -6873,11 +6879,11 @@ All Mail first; Spam and Trash too when WITH-SPAM-TRASH."
   (let ((total 0))
     (unwind-protect
         (progn
-          (cl-incf total (nngmail--imap-import-mailbox account (nngmail--imap-mailbox 'all) count
+          (cl-incf total (nngmail--imap-import-mailbox account (nngmail--imap-mailbox account 'all) count
                                                        phase newest-first))
           (when with-spam-trash
             (dolist (kind '(spam trash))
-              (cl-incf total (nngmail--imap-import-mailbox account (nngmail--imap-mailbox kind)
+              (cl-incf total (nngmail--imap-import-mailbox account (nngmail--imap-mailbox account kind)
                                                            nil phase newest-first)))))
       (nngmail--imap-close))
     total))
@@ -6900,7 +6906,7 @@ nngmail's processing; if this is slow, it is the link or Gmail."
     (unwind-protect
         (with-current-buffer (nngmail--imap-open account)
           (pcase-let* ((t0 (float-time))
-                       (all-mail (nngmail--imap-mailbox 'all))
+                       (all-mail (nngmail--imap-mailbox account 'all))
                        (`(,exists . ,uidnext) (nngmail--imap-examine all-mail)))
             (push (format "EXAMINE %s: %s messages, UIDNEXT %s, %.2fs"
                           all-mail (nngmail--fmt-num exists) uidnext (- (float-time) t0))

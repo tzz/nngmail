@@ -2049,59 +2049,71 @@ again on the next sync."
   "Gmail's system folders are found by their special-use flags, in any language.
 An option naming a folder the server does not list is skipped, with a
 log line; when nothing carries the flag the error names Gmail's \"Show
-in IMAP\" setting and lists what the server has."
-  (let ((nngmail--imap-mailboxes nil)
-        (nngmail-imap-all-mail nil) (nngmail-imap-spam nil) (nngmail-imap-trash nil)
-        (logged nil))
-    (cl-letf (((symbol-function 'nngmail--log)
-               (lambda (fmt &rest args) (push (apply #'format fmt args) logged)))
-              ((symbol-function 'nnimap-command)
-               (lambda (&rest _)
-                 ;; what nnimap-command returns for a Gmail LIST, old-style account
-                 '(t ("LIST" ("\\HasNoChildren") "/" "INBOX")
-                     ("LIST" ("\\HasChildren" "\\Noselect") "/" "[Imap]")
-                     ("LIST" ("\\All" "\\HasNoChildren") "/" "[Imap]/All Mail")
-                     ("LIST" ("\\HasNoChildren" "\\Junk") "/" "[Imap]/Spam")
-                     ("LIST" ("\\HasNoChildren" "\\Trash") "/" "[Imap]/Trash")
-                     ("LIST" ("\\HasNoChildren" "\\Sent") "/" "[Imap]/Sent Mail")))))
-      (should (equal "[Imap]/All Mail" (nngmail--imap-mailbox 'all)))
-      (should (equal "[Imap]/Spam" (nngmail--imap-mailbox 'spam)))
-      (should (equal "[Imap]/Trash" (nngmail--imap-mailbox 'trash)))
-      (should-not logged)
-      ;; the option wins when the server lists that folder
-      (let ((nngmail-imap-spam "[Imap]/Spam"))
-        (should (equal "[Imap]/Spam" (nngmail--imap-mailbox 'spam))))
-      ;; an option naming an absent folder (the pre-1.4.0 default, say)
-      ;; gives way to the flagged folder, and says so once in the log
-      (let ((nngmail-imap-all-mail "[Gmail]/All Mail"))
-        (should (equal "[Imap]/All Mail" (nngmail--imap-mailbox 'all)))
-        (should (= 1 (length logged)))
-        (should (string-match-p "nngmail-imap-all-mail.*\\[Gmail\\]/All Mail.*not list.*\\[Imap\\]/All Mail"
-                                (car logged))))
-      ;; a LIST is sent once per connection
-      (let ((lists 0))
-        (cl-letf (((symbol-function 'nnimap-command)
-                   (lambda (&rest _) (cl-incf lists) '(t))))
-          (nngmail--imap-mailbox 'trash)
-          (should (= 0 lists)))))
-    ;; All Mail hidden from IMAP (his m6mini account, 2026-11-27): no \\All
-    ;; flag anywhere; the error names the setting and lists the folders
-    (setq nngmail--imap-mailboxes nil)
-    (cl-letf (((symbol-function 'nngmail--log) #'ignore)
-              ((symbol-function 'nnimap-command)
-               (lambda (&rest _)
-                 '(t ("LIST" ("\\HasNoChildren") "/" "INBOX")
-                     ("LIST" ("\\HasNoChildren") "/" "Trash")
-                     ("LIST" ("\\HasChildren" "\\Noselect") "/" "[Gmail]")
-                     ("LIST" ("\\HasNoChildren" "\\Junk") "/" "[Gmail]/Spam")))))
-      (let ((nngmail-imap-all-mail "[Gmail]/All Mail"))
-        (let ((err (should-error (nngmail--imap-mailbox 'all) :type 'nngmail-error)))
-          (should (string-match-p "\"\\[Gmail\\]/All Mail\" is not there" (cadr err)))
-          (should (string-match-p "Show in IMAP" (cadr err)))
-          (should (string-match-p "INBOX, Trash, \\[Gmail\\], \\[Gmail\\]/Spam" (cadr err)))))
-      ;; a plain "Trash" label is not Gmail's trash: no \\Trash flag
-      (should-error (nngmail--imap-mailbox 'trash) :type 'nngmail-error)
-      (should (equal "[Gmail]/Spam" (nngmail--imap-mailbox 'spam))))))
+in IMAP\" setting and lists what the server has.  The LIST runs in the
+connection's buffer, whatever buffer the caller is in: `nnimap-command'
+erases the current buffer first, and from a read-only *Group* that
+stopped every IMAP backfill (2026-11-28)."
+  (let* ((conn (generate-new-buffer " *nngmail-imap test*"))
+         (account (nngmail-test--account))
+         (nngmail--imap-mailboxes nil)
+         (nngmail-imap-all-mail nil) (nngmail-imap-spam nil) (nngmail-imap-trash nil)
+         (logged nil)
+         (lists 0)
+         (reply '(("LIST" ("\\HasNoChildren") "/" "INBOX")
+                  ("LIST" ("\\HasChildren" "\\Noselect") "/" "[Imap]")
+                  ("LIST" ("\\All" "\\HasNoChildren") "/" "[Imap]/All Mail")
+                  ("LIST" ("\\HasNoChildren" "\\Junk") "/" "[Imap]/Spam")
+                  ("LIST" ("\\HasNoChildren" "\\Trash") "/" "[Imap]/Trash")
+                  ("LIST" ("\\HasNoChildren" "\\Sent") "/" "[Imap]/Sent Mail"))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'nngmail--log)
+                   (lambda (fmt &rest args) (push (apply #'format fmt args) logged)))
+                  ((symbol-function 'nngmail--imap-open) (lambda (&rest _) conn))
+                  ((symbol-function 'nnimap-command)
+                   (lambda (&rest _)
+                     ;; the real one starts with this, in the current buffer
+                     (erase-buffer)
+                     (cl-incf lists)
+                     (cons t reply))))
+          ;; called from a read-only buffer, as `nngmail-backfill' is from *Group*
+          (with-temp-buffer
+            (insert "group lines")
+            (setq buffer-read-only t)
+            (should (equal "[Imap]/All Mail" (nngmail--imap-mailbox account 'all)))
+            (should (equal "[Imap]/Spam" (nngmail--imap-mailbox account 'spam)))
+            (should (equal "[Imap]/Trash" (nngmail--imap-mailbox account 'trash)))
+            (should (equal "group lines" (buffer-string))))
+          (should-not logged)
+          ;; a LIST is sent once per connection
+          (should (= 1 lists))
+          ;; the option wins when the server lists that folder
+          (let ((nngmail-imap-spam "[Imap]/Spam"))
+            (should (equal "[Imap]/Spam" (nngmail--imap-mailbox account 'spam))))
+          ;; an option naming an absent folder (the pre-1.4.0 default, say)
+          ;; gives way to the flagged folder, and says so once in the log
+          (let ((nngmail-imap-all-mail "[Gmail]/All Mail"))
+            (should (equal "[Imap]/All Mail" (nngmail--imap-mailbox account 'all)))
+            (should (= 1 (length logged)))
+            (should (string-match-p "nngmail-imap-all-mail.*\\[Gmail\\]/All Mail.*not list.*\\[Imap\\]/All Mail"
+                                    (car logged))))
+          (should (= 1 lists))
+          ;; All Mail hidden from IMAP (his m6mini account, 2026-11-27): no
+          ;; \\All flag anywhere; the error names the setting and lists the
+          ;; folders
+          (setq nngmail--imap-mailboxes nil logged nil
+                reply '(("LIST" ("\\HasNoChildren") "/" "INBOX")
+                        ("LIST" ("\\HasNoChildren") "/" "Trash")
+                        ("LIST" ("\\HasChildren" "\\Noselect") "/" "[Gmail]")
+                        ("LIST" ("\\HasNoChildren" "\\Junk") "/" "[Gmail]/Spam")))
+          (let ((nngmail-imap-all-mail "[Gmail]/All Mail"))
+            (let ((err (should-error (nngmail--imap-mailbox account 'all) :type 'nngmail-error)))
+              (should (string-match-p "\"\\[Gmail\\]/All Mail\" is not there" (cadr err)))
+              (should (string-match-p "Show in IMAP" (cadr err)))
+              (should (string-match-p "INBOX, Trash, \\[Gmail\\], \\[Gmail\\]/Spam" (cadr err)))))
+          ;; a plain "Trash" label is not Gmail's trash: no \\Trash flag
+          (should-error (nngmail--imap-mailbox account 'trash) :type 'nngmail-error)
+          (should (equal "[Gmail]/Spam" (nngmail--imap-mailbox account 'spam))))
+      (kill-buffer conn))))
 
 (ert-deftest nngmail-test-reload ()
   "`nngmail-reload' reloads the nngmail features, upgrades stale account
