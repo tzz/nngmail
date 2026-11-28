@@ -208,10 +208,10 @@ cleared; see the Commentary for what survives and what does not."
   ;; the reloader applies right away instead of one restart later.
   ;; The re-entered call sees the flag and does the real work.
   (if (and (not nngmail-reload--self-reloaded)
-           (nngmail-reload--library-file 'nngmail-reload))
+           (nngmail--source-file 'nngmail-reload))
       (let ((nngmail-reload--self-reloaded t)
             (load-prefer-newer t))
-        (load (nngmail-reload--library-file 'nngmail-reload) nil t)
+        (load (nngmail--source-file 'nngmail-reload) nil t)
         (funcall 'nngmail-reload verbose))
     (nngmail-reload--run verbose)))
 
@@ -275,9 +275,10 @@ VERBOSE lists each file as it loads."
     (nngmail-reload--forget-after-load-forms)
     (let ((standards (nngmail-reload--option-standards)))
       (dolist (feature (nngmail-reload-features))
-        (let ((file (nngmail-reload--library-file feature)))
+        ;; the .el by name: a bare name could hand `load' a stale .eln
+        (let ((file (nngmail--source-file feature)))
           (if (null file)
-              (push (cons feature "no file found") failed)
+              (push (cons feature "no .el found") failed)
             (condition-case err
                 (progn
                   (load file nil (not verbose))

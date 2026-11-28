@@ -2101,8 +2101,10 @@ objects and clears the image caches."
                       ;; Skip the self-reload indirection.
                       (nngmail-reload--self-reloaded t))
               (should (>= (nngmail-reload) 1))
-              (should (member "nngmail" loaded))
-              (should (member "nngmail-tests" loaded))
+              ;; the .el by name, never a bare name a stale .eln could answer
+              (should (member "nngmail.el" loaded))
+              (should (member "nngmail-tests.el" loaded))
+              (should-not (seq-find (lambda (f) (not (string-suffix-p ".el" f))) loaded))
               (should (memq 'nngmail-summary-label-map maps))
               (should unbound-during))
           (pcase-dolist (`(,s . ,v) saved) (set s v))))

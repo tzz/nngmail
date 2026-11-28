@@ -293,7 +293,7 @@ Defaults to the nngmail server name.")
   db                  ; open sqlite object, see "Persistence"
   header-lru)         ; list of article numbers, most recently used first
 
-(defconst nngmail-version "1.4.0"
+(defconst nngmail-version "1.4.1"
   "The nngmail code version.  Bump on every change that a test drive can see.
 `nngmail-build-info' prints it with the source dates, so a report says
 which code produced it.")
@@ -328,6 +328,18 @@ On `after-load-functions'."
   (let ((file (or (locate-library (symbol-name feature))
                   (symbol-file feature 'provide))))
     (and file (file-name-sans-extension file))))
+
+(defun nngmail--source-file (feature)
+  "The .el source of FEATURE, or nil.
+For reloading: `load' of a bare name prefers a byte- or native-compiled
+copy when one looks newer, and on a machine with native compilation the
+old source's .eln in the cache won that race after a `git pull', so the
+reload ran the old code and reported the old version (2026-11-27).
+Naming the .el leaves no choice."
+  (when-let* ((base (nngmail--library-file feature))
+              (el (concat base ".el"))
+              ((file-exists-p el)))
+    el))
 
 ;;;###autoload
 (defun nngmail-build-info ()
