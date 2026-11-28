@@ -1,6 +1,14 @@
 """Minimal Gmail-flavoured IMAP server for nngmail import tests.
 N messages with sparse UIDs (every 3rd UID missing), X-GM-* attributes,
-literal header blocks. Plain TCP; the client is told to use 'network'."""
+literal header blocks. Plain TCP; the client is told to use 'network'.
+
+usage: test-imap-server.py [N] [DELAY] [FLAGS] [RATE] [PORT]
+  N      messages in All Mail (5000)
+  DELAY  seconds before each FETCH reply (0)
+  FLAGS  "disabled": refuse AUTHENTICATE as Gmail does with IMAP off;
+         "hidden": no \\All folder in LIST (All Mail not shown in IMAP)
+  RATE   bytes/s per connection, 0 = unlimited
+  PORT   TCP port (1993); 0 picks a free one, printed on stdout"""
 import socketserver, sys, re, time
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 5000
 DELAY = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
@@ -45,8 +53,21 @@ class H(socketserver.StreamRequestHandler):
                     self.send("%s NO [ALERT] IMAP access is disabled for your domain.\r\n" % tag)
                 else:
                     self.send("* CAPABILITY IMAP4rev1 IDLE X-GM-EXT-1\r\n%s OK success\r\n" % tag)
+            elif cmd == "LIST":
+                # Gmail's shape: system folders carry RFC 6154 flags; the
+                # All Mail flag is withheld when started with "hidden".
+                lines = ['* LIST (\\HasNoChildren) "/" "INBOX"',
+                         '* LIST (\\HasChildren \\Noselect) "/" "[Gmail]"',
+                         '* LIST (\\HasNoChildren \\Junk) "/" "[Gmail]/Spam"',
+                         '* LIST (\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"']
+                if "hidden" not in DISABLED:
+                    lines.insert(2, '* LIST (\\All \\HasNoChildren) "/" "[Gmail]/All Mail"')
+                self.send("\r\n".join(lines) + "\r\n%s OK Success\r\n" % tag)
             elif cmd == "EXAMINE":
-                self.send("* %d EXISTS\r\n* OK [UIDVALIDITY 1] UIDs valid\r\n* OK [UIDNEXT %d] Predicted next UID\r\n%s OK [READ-ONLY] examined\r\n" % (N, UIDNEXT, tag))
+                # All Mail holds the N messages; Spam and Trash are empty.
+                exists = N if "All Mail" in rest else 0
+                uidnext = UIDNEXT if exists else 1
+                self.send("* %d EXISTS\r\n* OK [UIDVALIDITY 1] UIDs valid\r\n* OK [UIDNEXT %d] Predicted next UID\r\n%s OK [READ-ONLY] examined\r\n" % (exists, uidnext, tag))
             elif cmd == "UID":
                 mm = re.match(r"\s*FETCH (\d+):(\d+)", rest)
                 lo, hi = int(mm.group(1)), int(mm.group(2))
@@ -61,5 +82,8 @@ class H(socketserver.StreamRequestHandler):
                 self.send("%s BAD unknown\r\n" % tag)
 DISABLED = sys.argv[3] if len(sys.argv) > 3 else ""
 RATE = float(sys.argv[4]) if len(sys.argv) > 4 else 0  # bytes/s per connection, 0 = unlimited
+PORT = int(sys.argv[5]) if len(sys.argv) > 5 else 1993
 socketserver.TCPServer.allow_reuse_address = True
-socketserver.ThreadingTCPServer(("127.0.0.1", 1993), H).serve_forever()
+server = socketserver.ThreadingTCPServer(("127.0.0.1", PORT), H)
+print("listening on %d" % server.server_address[1], flush=True)
+server.serve_forever()

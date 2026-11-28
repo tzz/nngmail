@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Teodor Zlatanov
 
 ;; Author: Teodor Zlatanov <tzz@lifelogs.com>
-;; Version: 1.4.4
+;; Version: 1.5.0
 ;; Package-Requires: ((emacs "29.1") (oauth2 "0.19"))
 ;; Emacs must be built with SQLite (--with-sqlite3); see `nngmail--require-sqlite'.
 ;; Keywords: mail, news, gnus
@@ -293,7 +293,7 @@ Defaults to the nngmail server name.")
   db                  ; open sqlite object, see "Persistence"
   header-lru)         ; list of article numbers, most recently used first
 
-(defconst nngmail-version "1.4.4"
+(defconst nngmail-version "1.5.0"
   "The nngmail code version.  Bump on every change that a test drive can see.
 `nngmail-build-info' prints it with the source dates, so a report says
 which code produced it.")
@@ -4587,10 +4587,38 @@ database with its first `nngmail--set-labels'."
              when (string-equal (alist-get 'name h) name)
              return (alist-get 'value h))))
 
+(defcustom nngmail-charset-synonyms '((windows-bg . windows-1251))
+  "Charset names in old mail that Emacs does not know, and what to decode them as.
+Added to `mm-charset-synonym-alist' while nngmail decodes headers.
+Mail from the 1990s and 2000s carries vendor names that never made it
+to IANA: \"windows-bg\" was a Bulgarian Windows name for code page
+1251."
+  :type '(alist :key-type symbol :value-type coding-system))
+
+(defvar nngmail--unknown-charsets nil
+  "Charset names that `nngmail--decode-header' met and could not decode.
+Each is logged once per session instead of once per header: a bulk
+import of decades of mail would otherwise put thousands of \"Unknown
+charset\" lines in *Messages*.")
+
 (defun nngmail--decode-header (value)
-  "RFC 2047-decode VALUE for display; Gmail sometimes pre-decodes."
+  "RFC 2047-decode VALUE for display; Gmail sometimes pre-decodes.
+Charsets in `nngmail-charset-synonyms' decode as their synonym.  One
+Emacs cannot decode is left as it came, and noted once in the log;
+`mm-util' would `message' it for every header."
   (if (null value) ""
-    (let ((v (mail-decode-encoded-word-string value)))
+    (let* ((mm-charset-synonym-alist (append nngmail-charset-synonyms mm-charset-synonym-alist))
+           (v (cl-letf* ((real (symbol-function 'message))
+                         ((symbol-function 'message)
+                          (lambda (fmt &rest args)
+                            (if (and (stringp fmt) (string-prefix-p "Unknown charset: " fmt))
+                                (let ((name (format "%s" (car args))))
+                                  (unless (member name nngmail--unknown-charsets)
+                                    (push name nngmail--unknown-charsets)
+                                    (nngmail--log "unknown charset %s in a header; left undecoded (see `nngmail-charset-synonyms')"
+                                                  name)))
+                              (apply real fmt args)))))
+                (mail-decode-encoded-word-string value))))
       (replace-regexp-in-string "[\n\r\t]+" " " v))))
 
 (defun nngmail--make-header (num msg)
@@ -5414,49 +5442,67 @@ call.  Answer W at any quota prompt to let it run."
                           (_ (format "pacing: %s units/min" (nngmail--fmt-num pace))))))
     (when (and use-imap query)
       (user-error "nngmail: IMAP cannot apply the Gmail query %S; use the REST server" query))
-    (let ((n (condition-case err
-                 (if use-imap
-                     (condition-case imap-err
-                         ;; Unlimited: oldest first, so article numbers
-                         ;; ascend with time like the rest of the index.
-                         ;; Counted: newest first, so "1,000 more" means
-                         ;; the most recent thousand.
-                         (nngmail--imap-import account count "backfilling (IMAP)" (and count t) t)
-                       (nngmail-imap-unavailable
-                        ;; Degrade: say why, remember it, and do the same
-                        ;; job over REST with the pacing the user chose.
-                        (setq nngmail--imap-unavailable-reason (cadr imap-err))
-                        (nngmail--imap-close)
-                        (nngmail--imap-warn-fallback server (cadr imap-err) pace)
-                        (nngmail--backfill account count query nil "backfilling"))
-                       (nngmail-imap-mailbox-hidden
-                        ;; Not an error of ours: a Gmail setting.  Explain
-                        ;; the fix in a help window; the user chose IMAP
-                        ;; for its speed, so no silent REST fallback.
-                        (nngmail--imap-close)
-                        (nngmail--imap-explain-hidden imap-err)
-                        nil))
-                   (nngmail--backfill account count query nil "backfilling"))
-               (nngmail-aborted
-                (nngmail--message 5 "%s: backfill paused; run nngmail-backfill again to continue"
-                                  server)
-                nil)
-               (nngmail-busy
-                (nngmail--message 5 "%s: a sync is already talking to Gmail; run nngmail-backfill again when it finishes"
-                                  server)
-                nil)
-               (nngmail-error
+    (cl-flet ((report (n)
+                (nngmail--progress account nil)
+                (nngmail--message 5 "%s: backfilled %s message%s%s"
+                                  server (nngmail--fmt-num n) (if (= n 1) "" "s")
+                                  (cond (query (format " matching %S" query))
+                                        (count "")
+                                        (t " (whole mailbox reached)"))))
+              (stopped (err)
                 (nngmail--message 3 "%s: backfill stopped: %s (run nngmail-backfill again to continue)"
-                                  server (error-message-string err))
-                nil))))
-      (when n
-        (nngmail--progress account nil)
-        (nngmail--message 5 "%s: backfilled %s message%s%s"
-                          server (nngmail--fmt-num n) (if (= n 1) "" "s")
-                          (cond (query (format " matching %S" query))
-                                (count "")
-                                (t " (whole mailbox reached)"))))
-      n)))
+                                  server (error-message-string err))))
+      (let ((n (condition-case err
+                   (if use-imap
+                       (condition-case imap-err
+                           ;; Unlimited: oldest first, so article numbers
+                           ;; ascend with time like the rest of the index.
+                           ;; Counted: newest first, so "1,000 more" means
+                           ;; the most recent thousand.
+                           (if noninteractive
+                               (nngmail--imap-import account count "backfilling (IMAP)" (and count t) t)
+                             ;; Interactive: the import runs from a timer
+                             ;; and this command returns at once, so Emacs
+                             ;; stays usable; the result is reported when
+                             ;; it ends.  Return `background' so the
+                             ;; caller does not report 0.
+                             (nngmail--imap-import-background
+                              account count "backfilling (IMAP)" (and count t) t
+                              (lambda (added err)
+                                (cond ((null err) (report added))
+                                      ((eq (car err) 'quit)
+                                       (nngmail--message 5 "%s: backfill stopped; %s message%s kept, run nngmail-backfill again to continue"
+                                                         server (nngmail--fmt-num added) (if (= added 1) "" "s")))
+                                      (t (stopped err)))))
+                             'background)
+                         (nngmail-imap-unavailable
+                          ;; Degrade: say why, remember it, and do the same
+                          ;; job over REST with the pacing the user chose.
+                          (setq nngmail--imap-unavailable-reason (cadr imap-err))
+                          (nngmail--imap-close)
+                          (nngmail--imap-warn-fallback server (cadr imap-err) pace)
+                          (nngmail--backfill account count query nil "backfilling"))
+                         (nngmail-imap-mailbox-hidden
+                          ;; Not an error of ours: a Gmail setting.  Explain
+                          ;; the fix in a help window; the user chose IMAP
+                          ;; for its speed, so no silent REST fallback.
+                          (nngmail--imap-close)
+                          (nngmail--imap-explain-hidden imap-err)
+                          nil))
+                     (nngmail--backfill account count query nil "backfilling"))
+                 (nngmail-aborted
+                  (nngmail--message 5 "%s: backfill paused; run nngmail-backfill again to continue"
+                                    server)
+                  nil)
+                 (nngmail-busy
+                  (nngmail--message 5 "%s: a sync is already talking to Gmail; run nngmail-backfill again when it finishes"
+                                    server)
+                  nil)
+                 (nngmail-error
+                  (stopped err)
+                  nil))))
+        (when (numberp n) (report n))
+        n))))
 
 ;;;; Fetching more on demand (C-u N RET)
 
@@ -6861,12 +6907,17 @@ ACCOUNT is the nngmail account."
       (when (nngmail-import-on-done imp)
         (funcall (nngmail-import-on-done imp) imp)))))
 
+;;;###autoload
 (defun nngmail-import-stop ()
-  "Stop the running background IMAP import; what was imported is kept."
+  "Stop the running background IMAP import; what was imported is kept.
+The next `nngmail-backfill' over IMAP resumes from the checkpoint."
   (interactive)
   (if (null nngmail--import)
       (message "nngmail: no import running")
-    (setf (nngmail-import-done nngmail--import) t)
+    ;; Recorded as a quit, so a chain of mailboxes stops here too and
+    ;; the caller's report says "stopped", not "finished".
+    (setf (nngmail-import-error nngmail--import) '(quit)
+          (nngmail-import-done nngmail--import) t)
     (nngmail--import-finish nngmail--import)
     (nngmail--imap-close)
     (message "nngmail: import stopped; M-x nngmail-backfill resumes it")))
@@ -6889,7 +6940,8 @@ and keeps what it imported."
             (accept-process-output nil 0.05))))
     (quit
      (unless (nngmail-import-finished imp)
-       (setf (nngmail-import-done imp) t)
+       (setf (nngmail-import-error imp) '(quit)
+             (nngmail-import-done imp) t)
        (nngmail--import-finish imp))
      (signal 'quit nil)))
   (when (nngmail-import-error imp)
@@ -6938,8 +6990,11 @@ name; once `nngmail--fetch-labels' has run the name resolves to an id."
       (setf (nngmail-account-dirty account) t))))
 
 (defun nngmail--imap-import (account count &optional phase newest-first with-spam-trash)
-  "Import COUNT messages (nil = all) into ACCOUNT over IMAP.
-All Mail first; Spam and Trash too when WITH-SPAM-TRASH."
+  "Import COUNT messages (nil = all) into ACCOUNT over IMAP, and wait.
+All Mail first; Spam and Trash too when WITH-SPAM-TRASH.  Return the
+number added.  Blocks the caller until the import ends (see
+`nngmail-import-wait'); the interactive command uses
+`nngmail--imap-import-background' instead, so Emacs stays usable."
   (let ((total 0))
     (unwind-protect
         (progn
@@ -6951,6 +7006,42 @@ All Mail first; Spam and Trash too when WITH-SPAM-TRASH."
                                                            nil phase newest-first)))))
       (nngmail--imap-close))
     total))
+
+(defun nngmail--imap-import-background (account count phase newest-first with-spam-trash on-done)
+  "Start the import of `nngmail--imap-import' and return at once.
+The mailboxes are imported one after the other from the import timer;
+when the last one ends (or one stops on an error or \\[keyboard-quit]) the
+connections are closed and ON-DONE is called with the number added
+and the error data, or nil.  The first mailbox is resolved and the
+import armed here, so a hidden mailbox or a refused connection is
+signalled to the caller as before; later mailboxes report through
+ON-DONE.  ACCOUNT, COUNT, PHASE and NEWEST-FIRST are as for
+`nngmail--imap-import'; WITH-SPAM-TRASH adds Spam and Trash after All
+Mail."
+  (let ((kinds (if with-spam-trash '(all spam trash) '(all)))
+        (total 0))
+    (cl-labels ((next (imp)
+                  ;; IMP is the import that just ended, or nil at the start.
+                  (when imp
+                    (cl-incf total (- (nngmail-import-added imp) (nngmail-import-added-before imp))))
+                  (let ((err (and imp (nngmail-import-error imp)))
+                        (kind (pop kinds)))
+                    (if (or err (null kind))
+                        (progn (nngmail--imap-close)
+                               (funcall on-done total err))
+                      (condition-case start-err
+                          (nngmail--import-start account (nngmail--imap-mailbox account kind)
+                                                 (and (eq kind 'all) count)
+                                                 phase newest-first #'next)
+                        ;; The first start signals to the caller: the
+                        ;; problems worth a prompt (a hidden mailbox, IMAP
+                        ;; off) show up there.  Later ones report.
+                        (error (if imp
+                                   (progn (nngmail--imap-close)
+                                          (funcall on-done total start-err))
+                                 (nngmail--imap-close)
+                                 (signal (car start-err) (cdr start-err)))))))))
+      (next nil))))
 
 ;;;###autoload
 (defun nngmail-imap-benchmark (server &optional chunk)

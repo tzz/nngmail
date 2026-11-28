@@ -2464,6 +2464,191 @@ and the files edited after they were loaded (stale)."
             (should-not (string-search "STALE" (nngmail-build-info)))))
       (delete-directory dir t))))
 
+;;;; Live IMAP import against test/test-imap-server.py
+
+(defmacro nngmail-test-with-imap-server (args &rest body)
+  "Run BODY with test/test-imap-server.py started with ARGS (a list of strings).
+The server picks a free port; `nngmail-imap-address', the service and
+the stream type point nngmail at it in the clear.  Skipped when there
+is no python3."
+  (declare (indent 1))
+  `(progn
+     (skip-unless (executable-find "python3"))
+     (let* ((script (expand-file-name "test-imap-server.py"
+                                      (file-name-directory
+                                       (or (locate-library "nngmail-tests") load-file-name))))
+            (buf (generate-new-buffer " *nngmail test imap server*"))
+            (proc (apply #'start-process "nngmail-test-imap" buf "python3" script
+                         (append ,args '("0"))))
+            port)
+       (set-process-query-on-exit-flag proc nil)
+       (unwind-protect
+           (progn
+             (with-timeout (10 (error "nngmail-test: IMAP server did not start: %s"
+                                      (with-current-buffer buf (buffer-string))))
+               (while (not (setq port (with-current-buffer buf
+                                        (goto-char (point-min))
+                                        (and (re-search-forward "listening on \\([0-9]+\\)" nil t)
+                                             (string-to-number (match-string 1))))))
+                 (accept-process-output proc 0.1)))
+             (let ((nngmail-imap-address "127.0.0.1")
+                   (nngmail--imap-service port)
+                   (nngmail--imap-stream-type 'network))
+               ,@body))
+         (when (process-live-p proc) (delete-process proc))
+         (kill-buffer buf)))))
+
+(defun nngmail-test--pump (predicate seconds)
+  "Run timers and process output until PREDICATE returns non-nil or SECONDS pass.
+Like an idle command loop: nothing else is called.  Return what PREDICATE returned."
+  (let ((deadline (+ (float-time) seconds)) result)
+    (while (and (not (setq result (funcall predicate)))
+                (< (float-time) deadline))
+      ;; The import's own timer may be due; `accept-process-output' runs
+      ;; timers only while it waits, so give it something to wait on.
+      (accept-process-output nil 0.05)
+      (nngmail-test--run-due-timers))
+    result))
+
+(defun nngmail-test--run-due-timers ()
+  "Run every timer in `timer-list' whose time has passed.
+`accept-process-output' runs timers only while it waits; once the
+sockets are quiet nothing wakes a due timer, as in `nngmail-import-wait'."
+  (dolist (timer (copy-sequence timer-list))
+    (when (and (memq timer timer-list)
+               (<= (timer-until timer (current-time)) 0))
+      (timer-event-handler timer))))
+
+(ert-deftest nngmail-test-imap-import-live-and-background ()
+  "A real IMAP import over the test server, the way `nngmail-backfill' runs it.
+Interactively the command returns at once and the import runs from a
+timer: Emacs is not blocked (the test's own loop keeps running and sees
+the counters move), All Mail is followed by Spam and Trash, the
+connections close at the end and the report arrives through the
+callback.  `nngmail-import-stop' ends the chain with \"stopped\" and
+keeps what was imported; the next run resumes from the checkpoint."
+  (nngmail-test-with-imap-server '("300" "0" "" "0")
+    (nngmail-test-with-mock `(("GET labels" . ,nngmail-test--labels))
+      (let ((a (nngmail-test--account))
+            (nngmail-imap-connections 3)
+            (nngmail-imap-chunk 40)
+            (nngmail--imap-unavailable-reason nil)
+            (nngmail-imap-all-mail nil)
+            messages done)
+        (cl-letf (((symbol-function 'nngmail--message)
+                   (lambda (_level fmt &rest args) (push (apply #'format fmt args) messages)))
+                  ((symbol-function 'display-warning) (lambda (&rest a) (error "warning: %S" a))))
+          ;; In batch the command would block; bind `noninteractive' off so
+          ;; it takes the interactive (background) branch under test.
+          (let ((noninteractive nil)
+                (t0 (float-time)))
+            (should (eq 'background (nngmail-backfill "test" nil nil 'none 'imap)))
+            ;; The command came back while the import had barely started.
+            (should (< (- (float-time) t0) 2.0))
+            (should nngmail--import)
+            (should (equal "[Gmail]/All Mail" (nngmail-import-mailbox nngmail--import)))
+            ;; Progress moves while "the user" does other things.
+            (should (nngmail-test--pump (lambda () (> (nngmail-import-scanned nngmail--import) 0)) 20))
+            ;; ...through Spam and Trash (empty) to the end.
+            (should (nngmail-test--pump
+                     (lambda () (setq done (seq-find (lambda (m) (string-match-p "backfilled" m)) messages)))
+                     60))
+            (should (string-match-p "test: backfilled 300 messages (whole mailbox reached)" done))
+            (should-not nngmail--import)
+            (should-not nngmail--imap-buffer)
+            (should-not nngmail--imap-extra-buffers)
+            (should-not (nngmail-account-backfill a))
+            (should (= 300 (hash-table-count (nngmail-account-num->id a))))
+            (should (= 300 (nngmail-test--header-count a)))
+            ;; Labels from the server reached the groups (work/project is a
+            ;; name the label table does not know; it stays a name).
+            (should (nngmail--group-member-p a "INBOX" 2))
+            ;; Nothing was logged as an error, nothing said "stopped".
+            (should-not (seq-find (lambda (m) (string-match-p "stopped" m)) messages))))))))
+
+(ert-deftest nngmail-test-imap-import-stop-and-resume ()
+  "`nngmail-import-stop' during a background backfill keeps what was imported,
+reports \"stopped\", closes the connections, and the next backfill
+resumes from the checkpoint instead of starting over."
+  (nngmail-test-with-imap-server '("400" "0.3" "" "0")
+    (nngmail-test-with-mock `(("GET labels" . ,nngmail-test--labels))
+      (let ((a (nngmail-test--account))
+            (nngmail-imap-connections 2)
+            (nngmail-imap-chunk 50)
+            (nngmail--imap-unavailable-reason nil)
+            (nngmail-imap-all-mail nil)
+            (noninteractive nil)
+            messages)
+        (cl-letf (((symbol-function 'nngmail--message)
+                   (lambda (_level fmt &rest args) (push (apply #'format fmt args) messages)))
+                  ((symbol-function 'display-warning) (lambda (&rest a) (error "warning: %S" a))))
+          (should (eq 'background (nngmail-backfill "test" nil nil 'none 'imap)))
+          ;; Let a chunk or two land, then stop.
+          (should (nngmail-test--pump (lambda () (>= (nngmail-import-added nngmail--import) 50)) 30))
+          (let ((added (nngmail-import-added nngmail--import)))
+            (nngmail-import-stop)
+            (should-not nngmail--import)
+            (should-not nngmail--imap-buffer)
+            (should (< added 400))
+            (should (= added (hash-table-count (nngmail-account-num->id a))))
+            (should (seq-find (lambda (m) (string-match-p "backfill stopped; [0-9,]+ messages kept" m))
+                              messages))
+            (should-not (seq-find (lambda (m) (string-match-p "backfilled" m)) messages))
+            ;; A checkpoint is there for the resume.
+            (should (nngmail-account-backfill a))
+            ;; Resume: the import picks up the stripes and finishes.
+            (setq messages nil)
+            (should (eq 'background (nngmail-backfill "test" nil nil 'none 'imap)))
+            (should (seq-find (lambda (m) (string-match-p "resuming IMAP import" m)) messages))
+            (should (nngmail-test--pump
+                     (lambda () (seq-find (lambda (m) (string-match-p "backfilled" m)) messages))
+                     90))
+            (should (= 400 (hash-table-count (nngmail-account-num->id a))))
+            (should-not (nngmail-account-backfill a))))))))
+
+(ert-deftest nngmail-test-imap-import-hidden-live ()
+  "Against a server whose LIST has no \\All folder, the backfill explains and
+imports nothing; nothing is left open."
+  (nngmail-test-with-imap-server '("50" "0" "hidden" "0")
+    (nngmail-test-with-mock `(("GET labels" . ,nngmail-test--labels))
+      (let ((a (nngmail-test--account))
+            (nngmail--imap-unavailable-reason nil)
+            (nngmail-imap-all-mail nil)
+            (noninteractive nil)
+            messages)
+        (when (get-buffer "*nngmail IMAP*") (kill-buffer "*nngmail IMAP*"))
+        (cl-letf (((symbol-function 'nngmail--message)
+                   (lambda (_level fmt &rest args) (push (apply #'format fmt args) messages))))
+          (should-not (nngmail-backfill "test" nil nil 'none 'imap))
+          (should (get-buffer "*nngmail IMAP*"))
+          (should (string-match-p "INBOX\n  \\[Gmail\\]\n  \\[Gmail\\]/Spam\n  \\[Gmail\\]/Trash"
+                                  (with-current-buffer "*nngmail IMAP*" (buffer-string))))
+          (kill-buffer "*nngmail IMAP*")
+          (should-not nngmail--import)
+          (should-not nngmail--imap-buffer)
+          (should (= 0 (hash-table-count (nngmail-account-num->id a)))))))))
+
+(ert-deftest nngmail-test-decode-header-charsets ()
+  "Vendor charset names decode through `nngmail-charset-synonyms'; a charset
+Emacs cannot decode is left as it came and noted in the log once per
+session, never in the echo area (mm-util would `message' per header)."
+  (let ((nngmail--unknown-charsets nil)
+        (gnus-verbose 9)
+        logged echoed)
+    (cl-letf (((symbol-function 'nngmail--log)
+               (lambda (fmt &rest args) (push (apply #'format fmt args) logged)))
+              ((symbol-function 'message)
+               (lambda (fmt &rest args) (when fmt (push (apply #'format fmt args) echoed)))))
+      (should (equal "Тест" (nngmail--decode-header "=?windows-bg?Q?=D2=E5=F1=F2?=")))
+      (should (equal "Тест" (nngmail--decode-header "=?windows-1251?Q?=D2=E5=F1=F2?=")))
+      (should-not logged)
+      (dotimes (i 3)
+        (should (equal (format "=?x-nonesuch?Q?=D2_%d?=" i)
+                       (nngmail--decode-header (format "=?x-nonesuch?Q?=D2_%d?=" i)))))
+      (should (equal '("x-nonesuch") nngmail--unknown-charsets))
+      (should (= 1 (length logged)))
+      (should (string-match-p "unknown charset x-nonesuch" (car logged)))
+      (should-not echoed))))
 
 (ert-deftest nngmail-test-imap-stripes ()
   "The UID space splits into contiguous, non-overlapping stripes that cover it."

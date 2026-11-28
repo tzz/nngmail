@@ -510,6 +510,23 @@ group is created.  IMAP cannot evaluate Gmail search syntax, so the
 IMAP server offers only counts and "all", and asks for no query; time
 windows, dates and =from:= style filters are the REST server's job.
 
+The import runs in the background: =M-x nngmail-backfill= returns at
+once and Emacs stays usable while a timer fetches and files in short
+slices (=nngmail-import-slice=, =nngmail-import-slice-gap=).  The
+status line shows scanned/added/total and the bytes in flight; the
+result ("backfilled N messages") arrives in the echo area and the log
+when the last mailbox is done.  =M-x nngmail-import-stop= ends it
+early and keeps what was imported; the next IMAP backfill resumes
+from the checkpoint (one cursor per connection), as it does after a
+crash or a =C-g=.
+
+Headers in old mail sometimes name a charset Emacs does not know
+(=windows-bg=, a Bulgarian Windows name for code page 1251).
+=nngmail-charset-synonyms= maps such names to a coding system while
+nngmail decodes; one it cannot map is left as it came and noted once
+per session in the log, instead of an "Unknown charset" message per
+header.
+
 IMAP must be enabled for the account (Gmail settings, "Forwarding and
 POP/IMAP").  If it is not, or the connection is refused, the backfill
 says so in a warning, does the same job over REST at REST speed, and
@@ -833,7 +850,9 @@ without the images.
   files edited after they were loaded).  Paste it into bug reports.
 
 - =M-x nngmail-backfill= — pull older messages into the local index (see
-  above).
+  above).  Over IMAP it runs in the background.
+- =M-x nngmail-import-stop= — end a running IMAP import; what was
+  imported is kept and the next backfill resumes it.
 - =M-x nngmail-show-labels= — labels of the article at point; with =C-u=,
   compare against Gmail and correct the local copy.
 - =M-x nngmail-summary-explain-labels= — legend for the label icons of
@@ -893,6 +912,8 @@ without the images.
 | =nngmail-offer-import=    | =ask= (default): offer a whole-mailbox IMAP import on first open |
 | =nngmail-imap-connections= | parallel IMAP connections for an import (8)     |
 | =nngmail-imap-chunk=      | messages per IMAP FETCH (2000)                  |
+| =nngmail-import-slice=    | seconds of import work per timer step (0.15)   |
+| =nngmail-charset-synonyms= | vendor charset names to decode as (windows-bg → windows-1251) |
 | =nngmail-initial-limit=   | newest N messages on first sync (nil = all)    |
 | =nngmail-label-limit=     | per-label top-up on first sync                 |
 | =nngmail-hidden-labels=   | label ids never shown as groups                |
