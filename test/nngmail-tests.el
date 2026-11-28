@@ -2043,7 +2043,26 @@ again on the next sync."
                   ((symbol-function 'nngmail--message) #'ignore)
                   ((symbol-function 'nngmail--log) #'ignore))
           (should-not (nngmail--maybe-offer-import b))
-          (should (string-match-p "IMAP import failed: .*Unknown Mailbox" warned)))))))
+          (should (string-match-p "IMAP import failed: .*Unknown Mailbox" warned)))
+        ;; All Mail hidden from IMAP: the help window with the steps, no
+        ;; warning, IMAP not marked unusable, the first sync goes on.
+        (setq nngmail--import-offered nil warned nil nngmail--imap-unavailable-reason nil)
+        (when (get-buffer "*nngmail IMAP*") (kill-buffer "*nngmail IMAP*"))
+        (cl-letf (((symbol-function 'nngmail--imap-import)
+                   (lambda (&rest _)
+                     (signal 'nngmail-imap-mailbox-hidden (list 'all "test" '("INBOX")))))
+                  ((symbol-function 'nngmail--imap-close) #'ignore)
+                  ((symbol-function 'y-or-n-p) (lambda (_) t))
+                  ((symbol-function 'display-warning) (lambda (&rest a) (setq warned (cadr a))))
+                  ((symbol-function 'nngmail--message) #'ignore)
+                  ((symbol-function 'nngmail--log) #'ignore))
+          (should-not (nngmail--maybe-offer-import b))
+          (should-not warned)
+          (should-not nngmail--imap-unavailable-reason)
+          (should (get-buffer "*nngmail IMAP*"))
+          (should (string-match-p "check\n\\s-*\"Show in IMAP\""
+                                  (with-current-buffer "*nngmail IMAP*" (buffer-string))))
+          (kill-buffer "*nngmail IMAP*"))))))
 
 (ert-deftest nngmail-test-imap-special-mailboxes ()
   "Gmail's system folders are found by their special-use flags, in any language.
@@ -2098,22 +2117,64 @@ stopped every IMAP backfill (2026-11-28)."
                                     (car logged))))
           (should (= 1 lists))
           ;; All Mail hidden from IMAP (his m6mini account, 2026-11-27): no
-          ;; \\All flag anywhere; the error names the setting and lists the
-          ;; folders
+          ;; \\All flag anywhere; a condition of its own carrying the kind,
+          ;; the account and the folders, and a log line with the detail
           (setq nngmail--imap-mailboxes nil logged nil
                 reply '(("LIST" ("\\HasNoChildren") "/" "INBOX")
                         ("LIST" ("\\HasNoChildren") "/" "Trash")
                         ("LIST" ("\\HasChildren" "\\Noselect") "/" "[Gmail]")
                         ("LIST" ("\\HasNoChildren" "\\Junk") "/" "[Gmail]/Spam")))
           (let ((nngmail-imap-all-mail "[Gmail]/All Mail"))
-            (let ((err (should-error (nngmail--imap-mailbox account 'all) :type 'nngmail-error)))
-              (should (string-match-p "\"\\[Gmail\\]/All Mail\" is not there" (cadr err)))
-              (should (string-match-p "Show in IMAP" (cadr err)))
-              (should (string-match-p "INBOX, Trash, \\[Gmail\\], \\[Gmail\\]/Spam" (cadr err)))))
+            (let ((err (should-error (nngmail--imap-mailbox account 'all)
+                                     :type 'nngmail-imap-mailbox-hidden)))
+              (should (equal (list 'all (nngmail-account-name account)
+                                   '("INBOX" "Trash" "[Gmail]" "[Gmail]/Spam"))
+                             (cdr err)))
+              (should (string-match-p "no IMAP folder has the \\\\All flag and `nngmail-imap-all-mail' (\"\\[Gmail\\]/All Mail\") is not listed either; the server lists: INBOX, Trash, \\[Gmail\\], \\[Gmail\\]/Spam$"
+                                      (car logged)))))
           ;; a plain "Trash" label is not Gmail's trash: no \\Trash flag
-          (should-error (nngmail--imap-mailbox account 'trash) :type 'nngmail-error)
+          (should-error (nngmail--imap-mailbox account 'trash) :type 'nngmail-imap-mailbox-hidden)
           (should (equal "[Gmail]/Spam" (nngmail--imap-mailbox account 'spam))))
       (kill-buffer conn))))
+
+(ert-deftest nngmail-test-backfill-explains-hidden-mailbox ()
+  "An IMAP backfill on an account that hides All Mail from IMAP is not an
+error: a help window gives the Gmail settings steps, the echo area a
+one-line summary, nothing runs over REST, and nothing says \"stopped\"."
+  (nngmail-test-with-mock nil
+    (nngmail-test--account)
+    (let ((nngmail--imap-unavailable-reason nil)
+          calls messages help)
+      (cl-letf (((symbol-function 'nngmail--imap-import)
+                 (lambda (&rest _)
+                   (push 'imap calls)
+                   (signal 'nngmail-imap-mailbox-hidden
+                           (list 'all "test" '("INBOX" "[Gmail]" "[Gmail]/Spam")))))
+                ((symbol-function 'nngmail--backfill)
+                 (lambda (&rest _) (push 'rest calls) 7))
+                ((symbol-function 'nngmail--imap-close) #'ignore)
+                ((symbol-function 'display-warning)
+                 (lambda (&rest _) (push 'warning calls)))
+                ((symbol-function 'nngmail--message)
+                 (lambda (_level fmt &rest args) (push (apply #'format fmt args) messages))))
+        (should-not (nngmail-backfill "test" nil nil 'none 'imap))
+        (should (equal '(imap) calls))
+        (should (get-buffer "*nngmail IMAP*"))
+        (with-current-buffer "*nngmail IMAP*"
+          (setq help (buffer-string)))
+        (should (string-match-p "test: Gmail does not show All Mail to IMAP" help))
+        (should (string-match-p "No folder in the account.s IMAP LIST carries the \\\\All flag" help))
+        (should (string-match-p "\"Labels\" tab" help))
+        (should (string-match-p "on the \"All Mail\" row, check\n\\s-*\"Show in IMAP\"" help))
+        (should (string-match-p "run M-x nngmail-backfill again" help))
+        (should (string-match-p "nngmail-imap-all-mail" help))
+        (should (string-match-p "  INBOX\n  \\[Gmail\\]\n  \\[Gmail\\]/Spam" help))
+        (should (seq-find (lambda (m) (string-match-p "Gmail hides All Mail from IMAP; see \\*nngmail IMAP\\*" m))
+                          messages))
+        (should-not (seq-find (lambda (m) (string-match-p "stopped" m)) messages))
+        ;; IMAP stays usable: the next backfill tries it again
+        (should-not nngmail--imap-unavailable-reason))
+      (when (get-buffer "*nngmail IMAP*") (kill-buffer "*nngmail IMAP*")))))
 
 (ert-deftest nngmail-test-reload ()
   "`nngmail-reload' reloads the nngmail features, upgrades stale account

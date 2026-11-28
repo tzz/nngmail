@@ -517,9 +517,11 @@ lists the IMAP server as unavailable for the rest of the session;
 =M-x nngmail-imap-retry= after enabling it.
 
 Each system folder must also be visible to IMAP.  An account that
-hides All Mail lists no =\\All= folder, and the import stops with an
-error that says so and names the folders it did see.  To show it, in
-the Gmail web UI for that account:
+hides All Mail lists no =\\All= folder.  That is not treated as an
+error: the backfill opens a =*nngmail IMAP*= help window with the
+steps below and the folders the server did list, imports nothing, and
+leaves IMAP available for the next try.  To show the folder, in the
+Gmail web UI for that account:
 
 1. Click the gear (top right), then *See all settings*.
 2. Open the *Labels* tab (direct link:

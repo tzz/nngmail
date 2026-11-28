@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Teodor Zlatanov
 
 ;; Author: Teodor Zlatanov <tzz@lifelogs.com>
-;; Version: 1.4.3
+;; Version: 1.4.4
 ;; Package-Requires: ((emacs "29.1") (oauth2 "0.19"))
 ;; Emacs must be built with SQLite (--with-sqlite3); see `nngmail--require-sqlite'.
 ;; Keywords: mail, news, gnus
@@ -293,7 +293,7 @@ Defaults to the nngmail server name.")
   db                  ; open sqlite object, see "Persistence"
   header-lru)         ; list of article numbers, most recently used first
 
-(defconst nngmail-version "1.4.3"
+(defconst nngmail-version "1.4.4"
   "The nngmail code version.  Bump on every change that a test drive can see.
 `nngmail-build-info' prints it with the source dates, so a report says
 which code produced it.")
@@ -4839,6 +4839,12 @@ ACCOUNT is the nngmail account."
                                 (nngmail--fmt-num (or nngmail-initial-limit 0)))
                         :warning)
        nil)
+      (nngmail-imap-mailbox-hidden
+       ;; A Gmail setting, not a fault: show the steps, then the normal
+       ;; first sync runs; the import is one setting away.
+       (nngmail--imap-close)
+       (nngmail--imap-explain-hidden err)
+       nil)
       ((nngmail-error error)
        ;; Anything else (EXAMINE of a mailbox that is not there, a parse
        ;; error) must be seen: silently falling through to the REST sync
@@ -5422,7 +5428,14 @@ call.  Answer W at any quota prompt to let it run."
                         (setq nngmail--imap-unavailable-reason (cadr imap-err))
                         (nngmail--imap-close)
                         (nngmail--imap-warn-fallback server (cadr imap-err) pace)
-                        (nngmail--backfill account count query nil "backfilling")))
+                        (nngmail--backfill account count query nil "backfilling"))
+                       (nngmail-imap-mailbox-hidden
+                        ;; Not an error of ours: a Gmail setting.  Explain
+                        ;; the fix in a help window; the user chose IMAP
+                        ;; for its speed, so no silent REST fallback.
+                        (nngmail--imap-close)
+                        (nngmail--imap-explain-hidden imap-err)
+                        nil))
                    (nngmail--backfill account count query nil "backfilling"))
                (nngmail-aborted
                 (nngmail--message 5 "%s: backfill paused; run nngmail-backfill again to continue"
@@ -6046,14 +6059,22 @@ LISTED is what the function `nngmail--imap-mailboxes' returned."
                             (cdr box)))
                 listed)))
 
+(define-error 'nngmail-imap-mailbox-hidden
+  "nngmail: Gmail hides this mailbox from IMAP" 'nngmail-error)
+
+(defconst nngmail--imap-kind-labels '((all . "All Mail") (spam . "Spam") (trash . "Trash"))
+  "What Gmail's settings page calls each mailbox kind.")
+
 (defun nngmail--imap-mailbox (account kind)
   "The IMAP name of ACCOUNT's Gmail KIND mailbox: `all', `spam' or `trash'.
 The option for KIND when it names a mailbox the server lists, else the
 folder Gmail flags for it.  An option naming a folder that is not there
 is skipped with a log line, so an old default such as \"[Gmail]/All
 Mail\" cannot stop an import on an account that calls it something
-else.  When neither is found the error says what the server listed:
-most often Gmail's \"Show in IMAP\" box for that system label is off."
+else.  When neither is found, Gmail's \"Show in IMAP\" box for that
+system label is off: signal `nngmail-imap-mailbox-hidden' with
+\(KIND ACCOUNT-NAME LISTED), for `nngmail--imap-explain-hidden' to turn
+into instructions."
   (let* ((option (pcase kind
                    ('all 'nngmail-imap-all-mail) ('spam 'nngmail-imap-spam) ('trash 'nngmail-imap-trash)))
          (wanted (symbol-value option))
@@ -6065,12 +6086,55 @@ most often Gmail's \"Show in IMAP\" box for that system label is off."
             (nngmail--log "IMAP: `%s' is %S, which the server does not list; using %s (flag %s) instead"
                           option wanted found flag))
           found)
-        (signal 'nngmail-error
-                (list (format "Cannot find Gmail's %s mailbox over IMAP: %sno folder has the %s flag.  In Gmail's web UI: gear > See all settings > Labels > System labels, check \"Show in IMAP\" on that row (see the README, Backfill); or set `%s'.  The server lists: %s"
-                              kind
-                              (if wanted (format "%S is not there and " wanted) "")
-                              flag option
-                              (mapconcat #'car listed ", ")))))))
+        (progn
+          (nngmail--log "%s: no IMAP folder has the %s flag%s; the server lists: %s"
+                        (nngmail-account-name account) flag
+                        (if wanted (format " and `%s' (%S) is not listed either" option wanted) "")
+                        (mapconcat #'car listed ", "))
+          (signal 'nngmail-imap-mailbox-hidden
+                  (list kind (nngmail-account-name account) (mapcar #'car listed)))))))
+
+(defun nngmail--imap-explain-hidden (err)
+  "Tell the user how to show the mailbox that ERR says Gmail hides from IMAP.
+ERR is an `nngmail-imap-mailbox-hidden' condition: (KIND NAME LISTED).
+Opens a help window with the steps in Gmail's settings and leaves a
+one-line summary in the echo area.  Nothing is retried: once the box is
+checked the next IMAP backfill finds the folder."
+  (pcase-let* ((`(,kind ,name ,listed) (cdr err))
+               (label (alist-get kind nngmail--imap-kind-labels))
+               (flag (alist-get kind nngmail--imap-kind-flags))
+               (summary (format "%s: Gmail hides %s from IMAP; see *nngmail IMAP* for how to show it"
+                                name label)))
+    (with-help-window "*nngmail IMAP*"
+      (princ (format-message "\
+%s: Gmail does not show %s to IMAP, so nngmail cannot import it.
+No folder in the account's IMAP LIST carries the %s flag.
+
+To show it, in the Gmail web UI signed in as this account:
+
+  1. Click the gear (top right), then \"See all settings\".
+  2. Open the \"Labels\" tab:
+     https://mail.google.com/mail/u/0/#settings/labels
+     (use u/1 and so on for a second signed-in account).
+  3. In \"System labels\" at the top, on the \"%s\" row, check
+     \"Show in IMAP\".
+
+There is no Save button on that page.  The change applies to the next
+IMAP LIST, so run M-x nngmail-backfill again and choose the IMAP server.
+Nothing was imported this time; the REST server (the other entry for
+this account in nngmail-backfill) does not need this setting, at
+about 3,000 messages a minute.
+
+If the folder exists under a name nngmail did not recognise, set
+`nngmail-imap-%s' to it.  The server listed:
+
+%s
+"
+                             name label flag label
+                             (pcase kind ('all "all-mail") ('spam "spam") ('trash "trash"))
+                             (mapconcat (lambda (m) (concat "  " m)) listed "\n"))))
+    (nngmail--message 5 "%s" summary)
+    summary))
 
 (defvar nngmail--imap-buffer nil
   "Process buffer of the primary IMAP bulk-import connection, or nil.
