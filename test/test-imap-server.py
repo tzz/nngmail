@@ -51,6 +51,13 @@ class H(socketserver.StreamRequestHandler):
             elif cmd == "AUTHENTICATE":
                 if "disabled" in DISABLED:
                     self.send("%s NO [ALERT] IMAP access is disabled for your domain.\r\n" % tag)
+                elif "badtoken" in DISABLED:
+                    # Gmail's shape for a rejected XOAUTH2 token: a
+                    # continuation carrying base64 JSON, then NO once the
+                    # client answers the challenge with an empty line.
+                    self.send("+ eyJzdGF0dXMiOiI0MDAiLCJzY2hlbWVzIjoiQmVhcmVyIiwic2NvcGUiOiJodHRwczovL21haWwuZ29vZ2xlLmNvbS8ifQ==\r\n")
+                    self.rfile.readline()
+                    self.send("%s NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)\r\n" % tag)
                 else:
                     self.send("* CAPABILITY IMAP4rev1 IDLE X-GM-EXT-1\r\n%s OK success\r\n" % tag)
             elif cmd == "LIST":

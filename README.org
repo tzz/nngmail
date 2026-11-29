@@ -533,6 +533,14 @@ says so in a warning, does the same job over REST at REST speed, and
 lists the IMAP server as unavailable for the rest of the session;
 =M-x nngmail-imap-retry= after enabling it.
 
+The IMAP login uses the OAuth access token nngmail holds for the REST
+API.  When Gmail rejects it (expired while Emacs was idle, or revoked),
+the server answers with a challenge instead of a plain NO; nngmail
+reads it, refreshes the token once and logs in again on the same
+connection.  A second rejection stops the backfill with the status
+Gmail gave and points at =M-x nngmail-reauthorize=; it is not a reason
+to fall back to REST.
+
 Each system folder must also be visible to IMAP.  An account that
 hides All Mail lists no =\\All= folder.  That is not treated as an
 error: the backfill opens a =*nngmail IMAP*= help window with the

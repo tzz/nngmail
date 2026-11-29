@@ -2628,6 +2628,77 @@ imports nothing; nothing is left open."
           (should-not nngmail--imap-buffer)
           (should (= 0 (hash-table-count (nngmail-account-num->id a)))))))))
 
+(ert-deftest nngmail-test-imap-rejected-token-live ()
+  "Gmail answers a stale XOAUTH2 token with a \"+ <base64 JSON>\" challenge and
+only sends the NO after the client ends the exchange.  The login reads
+the challenge, refreshes the token once and retries on the same
+connection; when the second try is rejected too the backfill stops
+with a message naming the status and `nngmail-reauthorize', and does
+not fall back to REST or mark IMAP unavailable.  Before this, the
+login waited for a tag that never came."
+  (nngmail-test-with-imap-server '("50" "0" "badtoken" "0")
+    (nngmail-test-with-mock `(("GET labels" . ,nngmail-test--labels))
+      (let ((a (nngmail-test--account))
+            (nngmail--imap-unavailable-reason nil)
+            (nngmail-imap-all-mail nil)
+            (noninteractive nil)
+            (refreshes 0)
+            (t0 (float-time))
+            messages rest)
+        (cl-letf (((symbol-function 'nngmail--force-refresh) (lambda (_) (cl-incf refreshes)))
+                  ((symbol-function 'nngmail--backfill) (lambda (&rest _) (setq rest t) 0))
+                  ((symbol-function 'display-warning) (lambda (&rest a) (error "warning: %S" a)))
+                  ((symbol-function 'nngmail--message)
+                   (lambda (_level fmt &rest args) (push (apply #'format fmt args) messages))))
+          (should-not (nngmail-backfill "test" nil nil 'none 'imap))
+          (should (< (- (float-time) t0) 10))
+          (should (= 1 refreshes))
+          (should-not rest)
+          (should-not nngmail--imap-unavailable-reason)
+          (should-not nngmail--imap-buffer)
+          (should (seq-find (lambda (m) (string-match-p "rejected the OAuth token for me@example.com twice (status 400, scheme Bearer); M-x nngmail-reauthorize" m))
+                            messages))
+          (should (= 0 (hash-table-count (nngmail-account-num->id a)))))))))
+
+(ert-deftest nngmail-test-plz-callbacks-name-their-own-process ()
+  "A plz callback that runs outside its request buffer (the :else of a curl
+deleted mid-flight) must mark its own process, not whichever request
+was started last: a cancelled page prefetch used to flag the live
+request that followed it as failed."
+  (skip-unless (and (executable-find "curl") (locate-library "plz")))
+  (require 'plz)
+  (nngmail-test-with-mock nil
+    (let* ((a (nngmail-test--account))
+           (nngmail-use-plz t)
+           (noninteractive nil)
+           (nngmail--inhibit-prefetch nil)
+           ;; a server that never answers: both requests stay in flight
+           (srv (make-network-process :name "nngmail-test-silent" :server t
+                                      :host "127.0.0.1" :service t :noquery t
+                                      :filter #'ignore))
+           (port (process-contact srv :service))
+           (nngmail--api (format "http://127.0.0.1:%d/" port)))
+      (unwind-protect
+          (let* ((first (nngmail--get-async a "messages" '(("pageToken" . "p1"))))
+                 (second (nngmail--get-async a "messages" '(("pageToken" . "p2"))))
+                 (p1 (nth 4 first)) (p2 (nth 4 second)))
+            (should (processp p1))
+            (should (processp p2))
+            (accept-process-output nil 0.2)
+            ;; the backfill is interrupted: its pending prefetch is deleted
+            (with-temp-buffer (delete-process p1))
+            ;; let plz's queued callback for p1 run
+            (dotimes (_ 10) (accept-process-output nil 0.05))
+            (dolist (timer (copy-sequence timer-list))
+              (when (and (memq timer timer-list) (eq (timer--function timer) 'plz--respond))
+                (timer-event-handler timer)))
+            (should (eq 'error (process-get p1 :nngmail-state)))
+            ;; the request still out is untouched
+            (should (eq 'pending (process-get p2 :nngmail-state)))
+            (should (process-live-p p2))
+            (delete-process p2))
+        (delete-process srv)))))
+
 (ert-deftest nngmail-test-decode-header-charsets ()
   "Vendor charset names decode through `nngmail-charset-synonyms'; a charset
 Emacs cannot decode is left as it came and noted in the log once per

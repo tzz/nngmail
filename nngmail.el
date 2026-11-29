@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Teodor Zlatanov
 
 ;; Author: Teodor Zlatanov <tzz@lifelogs.com>
-;; Version: 1.5.0
+;; Version: 1.5.1
 ;; Package-Requires: ((emacs "29.1") (oauth2 "0.19"))
 ;; Emacs must be built with SQLite (--with-sqlite3); see `nngmail--require-sqlite'.
 ;; Keywords: mail, news, gnus
@@ -293,7 +293,7 @@ Defaults to the nngmail server name.")
   db                  ; open sqlite object, see "Persistence"
   header-lru)         ; list of article numbers, most recently used first
 
-(defconst nngmail-version "1.5.0"
+(defconst nngmail-version "1.5.1"
   "The nngmail code version.  Bump on every change that a test drive can see.
 `nngmail-build-info' prints it with the source dates, so a report says
 which code produced it.")
@@ -2305,11 +2305,6 @@ Return (STATUS HEADERS-ALIST BODY-STRING)."
                      (buffer-substring-no-properties (point) (point-max)) 'utf-8)))
           (kill-buffer buf))))))
 
-(defvar nngmail--plz-last-proc nil
-  "The plz process most recently started by `nngmail--http-plz'.
-The callbacks capture it via `nngmail--plz-self', since plz calls them
-in the process buffer without passing the process.")
-
 (defcustom nngmail-request-timeout 60
   "Seconds to wait for Gmail to answer one HTTP request before giving up.
 A request that times out is retried with backoff like any transport
@@ -2318,10 +2313,6 @@ after it has rejected some parts for concurrency; keep this well above
 what a normal batch needs, but low enough that a stuck connection does
 not look like a frozen Emacs."
   :type 'integer)
-
-(defun nngmail--plz-self ()
-  "Return the plz process whose callback is currently running."
-  (or (get-buffer-process (current-buffer)) nngmail--plz-last-proc))
 
 (defun nngmail--plz-unpack (r)
   "Turn a `plz-response' or `plz-error' R into (STATUS HEADERS BODY) or signal."
@@ -2513,15 +2504,18 @@ Return (STATUS HEADERS-ALIST BODY-STRING)."
   (let* ((tunnel (member (upcase method) '("PATCH")))
          (method (if tunnel "POST" method))
          (headers (if tunnel (cons (cons "X-HTTP-Method-Override" "PATCH") headers) headers))
+         ;; see `nngmail--get-async' for why the callbacks carry their
+         ;; own process
+         (self (list nil))
          (proc (plz (intern (downcase method)) url
                 :headers headers :body body :body-type 'binary :as 'response
                 :timeout nngmail-request-timeout :decode nil
-                :then (lambda (r) (process-put (nngmail--plz-self) :nngmail-result r)
-                        (process-put (nngmail--plz-self) :nngmail-state 'done))
-                :else (lambda (e) (process-put (nngmail--plz-self) :nngmail-result e)
-                        (process-put (nngmail--plz-self) :nngmail-state 'error)))))
+                :then (lambda (r) (process-put (car self) :nngmail-result r)
+                        (process-put (car self) :nngmail-state 'done))
+                :else (lambda (e) (process-put (car self) :nngmail-result e)
+                        (process-put (car self) :nngmail-state 'error)))))
+    (setcar self proc)
     (process-put proc :nngmail-state (or (process-get proc :nngmail-state) 'pending))
-    (setq nngmail--plz-last-proc proc)
     (nngmail--track-request proc)
     (nngmail--plz-unpack (nngmail--plz-wait proc))))
 
@@ -3240,14 +3234,22 @@ ACCOUNT is the nngmail account."
     (nngmail--quota-wait (nngmail--quota-cost "GET" path nil))
     (let* ((url (nngmail--url path params))
            (access (nngmail--obtain-token account))
+           ;; The callbacks name their own process through this cell:
+           ;; plz runs :then in the request buffer, but :else for a curl
+           ;; that died (deleted on an interrupted backfill) in whatever
+           ;; buffer is current; `get-buffer-process' there is nil or
+           ;; someone else's, and the last request started is not
+           ;; necessarily this one, so neither names the process safely.
+           (self (list nil))
            (proc (plz 'get url
                    :headers `(("Authorization" . ,(concat "Bearer " access))
                               ("Accept" . "application/json"))
                    :as 'response :decode nil :timeout nngmail-request-timeout
-                   :then (lambda (r) (process-put (nngmail--plz-self) :nngmail-result r)
-                           (process-put (nngmail--plz-self) :nngmail-state 'done))
-                   :else (lambda (e) (process-put (nngmail--plz-self) :nngmail-result e)
-                           (process-put (nngmail--plz-self) :nngmail-state 'error)))))
+                   :then (lambda (r) (process-put (car self) :nngmail-result r)
+                           (process-put (car self) :nngmail-state 'done))
+                   :else (lambda (e) (process-put (car self) :nngmail-result e)
+                           (process-put (car self) :nngmail-state 'error)))))
+      (setcar self proc)
       (process-put proc :nngmail-state (or (process-get proc :nngmail-state) 'pending))
       (nngmail--track-request proc)
       (nngmail--trace "GET %s [prefetch]" url)
@@ -6253,16 +6255,24 @@ open; with EXTRA non-nil, always opens a new one and records it in
                 (nnimap-greeting nnimap-object) (plist-get props :greeting)
                 (nnimap-capabilities nnimap-object)
                 (mapcar #'upcase (split-string (or (plist-get props :capabilities) ""))))
-          (let ((result (nnimap-command
-                         "AUTHENTICATE XOAUTH2 %s"
-                         (base64-encode-string
-                          (format "user=%s\001auth=Bearer %s\001\001" user token) t))))
-            (unless (car result)
-              (let ((line (nngmail--imap-last-line)))
-                (delete-process stream)
-                (kill-buffer buf)
-                (signal 'nngmail-imap-unavailable
-                        (list (nngmail--imap-explain-login-failure user line))))))
+          (let ((outcome (nngmail--imap-authenticate user token)))
+            (when (eq (car outcome) 'rejected-token)
+              ;; Gmail's 400 "Bearer" challenge: the access token in
+              ;; memory is stale or revoked.  Refresh once and retry on
+              ;; the same connection, as the REST side does on a 401.
+              (nngmail--log "%s: IMAP rejected the OAuth token (%s); refreshing it and retrying"
+                            (nngmail-account-name account) (cdr outcome))
+              (nngmail--force-refresh account)
+              (setq token (nngmail--obtain-token account)
+                    outcome (nngmail--imap-authenticate user token)))
+            (unless (eq (car outcome) 'ok)
+              (delete-process stream)
+              (kill-buffer buf)
+              (signal (if (eq (car outcome) 'rejected-token) 'nngmail-error 'nngmail-imap-unavailable)
+                      (list (if (eq (car outcome) 'rejected-token)
+                                (format "Gmail IMAP rejected the OAuth token for %s twice (%s); M-x nngmail-reauthorize"
+                                        user (cdr outcome))
+                              (nngmail--imap-explain-login-failure user (cdr outcome)))))))
           (unless (nnimap-capability "X-GM-EXT-1")
             (nnimap-command "CAPABILITY")
             (unless (nnimap-capability "X-GM-EXT-1")
@@ -6280,6 +6290,55 @@ open; with EXTRA non-nil, always opens a new one and records it in
       (if extra
           (progn (push buf nngmail--imap-extra-buffers) buf)
         (setq nngmail--imap-buffer buf)))))
+
+(defun nngmail--imap-authenticate (user token)
+  "Send AUTHENTICATE XOAUTH2 for USER with TOKEN on the current connection.
+Return (ok), (rejected-token . TEXT) or (failed . LINE).
+
+A rejected token does not come back as a tagged NO at once: Gmail
+answers with a continuation, \"+ \" and base64 JSON such as
+{\"status\":\"400\",\"schemes\":\"Bearer\",\"scope\":...}, and waits
+for the client to end the exchange with an empty line before it sends
+the NO.  `nnimap-command' knows nothing of that and would wait for
+the tag until the connection drops; this reads the challenge, answers
+it, decodes the JSON for TEXT (\"status 400, scheme Bearer\"), and
+lets the caller refresh the token and try again."
+  (erase-buffer)
+  (let* ((proc (get-buffer-process (current-buffer)))
+         (sequence (let ((nnimap-streaming t))
+                     (nnimap-send-command "AUTHENTICATE XOAUTH2 %s"
+                                          (base64-encode-string
+                                           (format "user=%s\001auth=Bearer %s\001\001" user token) t))))
+         (tag (format "^%d " sequence))
+         (challenge nil))
+    (while (and (process-live-p proc)
+                (not challenge)
+                (not (save-excursion (goto-char (point-min))
+                                     (re-search-forward tag nil t))))
+      (save-excursion
+        (goto-char (point-min))
+        (when (re-search-forward "^\\+ ?\\(.*\\)\r?$" nil t)
+          (setq challenge (match-string 1))))
+      (unless challenge (accept-process-output proc 1)))
+    (cond
+     (challenge
+      ;; Finish the SASL exchange so the tagged line arrives and the
+      ;; connection stays usable for the retry.
+      (process-send-string proc "\r\n")
+      (nnimap-wait-for-response sequence)
+      (cons 'rejected-token (nngmail--imap-describe-challenge challenge)))
+     ((progn (goto-char (point-min))
+             (re-search-forward (concat tag "OK") nil t))
+      (list 'ok))
+     (t (cons 'failed (nngmail--imap-last-line))))))
+
+(defun nngmail--imap-describe-challenge (challenge)
+  "Gmail's XOAUTH2 CHALLENGE (base64 JSON) as a short description."
+  (condition-case nil
+      (let ((obj (json-parse-string (base64-decode-string (string-trim challenge))
+                                    :object-type 'alist)))
+        (format "status %s, scheme %s" (alist-get 'status obj) (alist-get 'schemes obj)))
+    (error (string-trim challenge))))
 
 (defun nngmail--imap-explain-login-failure (user line)
   "Turn Gmail's IMAP login rejection LINE for USER into advice."
